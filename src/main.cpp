@@ -293,7 +293,9 @@ static constexpr int LOG_RING_CAP = 96;
 static char gLogRing[LOG_RING_CAP][192];
 static int gLogRingHead = 0;   // indeks tulis berikutnya
 static int gLogRingCount = 0;  // jumlah baris valid (<= CAP)
+#ifndef ENV_DEV
 static bool gBootLogsFlushed = false;
+#endif
 static bool gPublishingLog = false;
 static unsigned long lastLogForwardMs = 0;
 
@@ -358,6 +360,7 @@ static void logf(LogLevel lvl, const char *tag, const char *fmt, ...) {
 #define LOGD(tag, ...) logf(LogLevel::DEBUG, tag, __VA_ARGS__)
 
 // Kirim log yang tertahan sebelum MQTT terhubung (trace boot) ke topik log.
+#ifndef ENV_DEV
 static void flushBootLogsToMqtt() {
   if (gBootLogsFlushed || !mqtt.connected()) return;
   gBootLogsFlushed = true;
@@ -371,6 +374,7 @@ static void flushBootLogsToMqtt() {
   gPublishingLog = false;
   LOGI("LOG", "Boot log ter-flush ke MQTT: %d baris terakhir (dari %d termbuffer)", n - start, n);
 }
+#endif  // !ENV_DEV
 
 // ----- Web serial-log viewer (server yang sama dengan captive portal) -----
 
@@ -1451,6 +1455,7 @@ static void onMqttCommand(char *topic, byte *payload, unsigned int length) {
 
 // ------------------------- MQTT -------------------------
 
+#ifndef ENV_DEV
 static bool connectMqttOnce() {
   if (isPlaceholder(cfg.mqttHost)) {
     LOGW("MQTT", "Host broker belum diisi (isi lewat hotspot setup).");
@@ -1481,6 +1486,7 @@ static bool connectMqttOnce() {
   }
   return ok;
 }
+#endif  // !ENV_DEV (dev lokal tanpa MQTT)
 
 static void publishLevel() {
   unsigned long prevBurstMs = lastBurstMs;
@@ -1659,8 +1665,10 @@ static void publishLevel() {
 // ------------------------- Setup & loop -------------------------
 
 static unsigned long lastPublishMs = 0;
+#ifndef ENV_DEV
 static unsigned long lastMqttAttemptMs = 0;
 static unsigned long mqttBackoffMs = 5000;  // backoff eksponensial reconnect prod: 5 dtk -> maks 300 dtk
+#endif
 static unsigned long lastWifiRetryMs = 0;
 static unsigned long wifiDownSinceMs = 0;
 static unsigned long lastDiagLogMs = 0;

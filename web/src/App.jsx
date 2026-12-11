@@ -564,7 +564,7 @@ export default function App() {
       username: MQTT_USERNAME || undefined,
       password: MQTT_PASSWORD || undefined,
       reconnectPeriod: 10000,
-      connectTimeout: 10000,
+      connectTimeout: 30000,
       keepalive: 120,
     });
     mqttClientRef.current = client;
