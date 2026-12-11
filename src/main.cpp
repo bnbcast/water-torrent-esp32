@@ -99,8 +99,15 @@ static const int DEFAULT_MQTT_PORT = SECRET_MQTT_PORT;
 static const char *DEFAULT_MQTT_USER = SECRET_MQTT_USER;
 static const char *DEFAULT_MQTT_PASSWORD = SECRET_MQTT_PASSWORD;
 
+#ifdef ENV_DEV
+static const char *DEFAULT_MQTT_TOPIC = "toren-dev/level";
+static const char *DEVICE_ID = "esp32-toren-dev-01";
+static const char *APP_ENV = "dev";
+#else
 static const char *DEFAULT_MQTT_TOPIC = "toren/level";
 static const char *DEVICE_ID = "esp32-toren-01";
+static const char *APP_ENV = "prod";
+#endif
 
 // GitHub OTA: repo publik pemilik rilis firmware.bin (default; bisa diganti
 // lewat hotspot setup dan tersimpan di NVS). Tag release terbaru dibandingkan
@@ -250,7 +257,11 @@ static String htmlEscape(const String &s) {
 // ============================================================================
 
 enum class LogLevel : uint8_t { ERROR = 0, WARN = 1, INFO = 2, DEBUG = 3 };
-static LogLevel gLogLevel = LogLevel::DEBUG;
+#ifdef ENV_PROD
+static LogLevel gLogLevel = LogLevel::INFO;  // prod: ringkas, hemat traffic log
+#else
+static LogLevel gLogLevel = LogLevel::DEBUG;  // dev: semua detail terlihat
+#endif
 
 static const char *levelToString(LogLevel lvl) {
   switch (lvl) {
@@ -284,6 +295,7 @@ static int gLogRingHead = 0;   // indeks tulis berikutnya
 static int gLogRingCount = 0;  // jumlah baris valid (<= CAP)
 static bool gBootLogsFlushed = false;
 static bool gPublishingLog = false;
+static unsigned long lastLogForwardMs = 0;
 
 static void logRingPush(const char *line) {
   strncpy(gLogRing[gLogRingHead], line, sizeof(gLogRing[0]) - 1);
@@ -320,14 +332,23 @@ static void logf(LogLevel lvl, const char *tag, const char *fmt, ...) {
   Serial.println(line);
   logRingPush(line);
 
-  const bool periodicSensor = (strcmp(tag, "SENS") == 0);
+  // Hemat biaya broker: tag periodik (SENS/DIAG/WEB) hanya ke Serial+web lokal,
+  // INFO di-throttle 250 ms; WARN/ERROR selalu diteruskan segera.
+  const bool periodicTag = (strcmp(tag, "SENS") == 0 || strcmp(tag, "DIAG") == 0 ||
+                            strcmp(tag, "WEB") == 0);
   const bool forward = !gPublishingLog && mqtt.connected() &&
                        ((uint8_t)lvl <= (uint8_t)LogLevel::WARN ||
-                        (lvl == LogLevel::INFO && !periodicSensor));
+                        (lvl == LogLevel::INFO && !periodicTag));
   if (forward) {
-    gPublishingLog = true;
-    mqtt.publish(mqttPrefixTopic("log").c_str(), line, false);
-    gPublishingLog = false;
+    unsigned long nowMs = millis();
+    bool throttled = (lvl == LogLevel::INFO && lastLogForwardMs > 0 &&
+                      nowMs - lastLogForwardMs < 250UL);
+    if (!throttled) {
+      lastLogForwardMs = nowMs;
+      gPublishingLog = true;
+      mqtt.publish(mqttPrefixTopic("log").c_str(), line, false);
+      gPublishingLog = false;
+    }
   }
 }
 
@@ -342,12 +363,13 @@ static void flushBootLogsToMqtt() {
   gBootLogsFlushed = true;
   gPublishingLog = true;
   int n = gLogRingCount;
+  int start = (n > 20) ? (n - 20) : 0;  // hemat: hanya 20 baris terakhir yang dikirim
   String topic = mqttPrefixTopic("log");
-  for (int i = 0; i < n; i++) {
+  for (int i = start; i < n; i++) {
     mqtt.publish(topic.c_str(), logRingAt(i), false);
   }
   gPublishingLog = false;
-  LOGI("LOG", "Boot log ter-flush ke MQTT: %d baris termbuffer", n);
+  LOGI("LOG", "Boot log ter-flush ke MQTT: %d baris terakhir (dari %d termbuffer)", n - start, n);
 }
 
 // ----- Web serial-log viewer (server yang sama dengan captive portal) -----
@@ -822,6 +844,13 @@ static uint32_t diagMqttFailures = 0;
 static uint32_t diagPublishFailures = 0;
 static bool ntpSynced = false;
 static unsigned long publishIntervalMs = PUBLISH_INTERVAL_MS;  // adaptif: 2 dtk saat muka air bergerak cepat
+// Hemat biaya broker: publish MQTT hanya bila level berubah berarti / status berubah / heartbeat 60 dtk.
+static bool hasPublished = false;
+static bool lastPublishedValid = false;
+static bool lastPublishedStale = false;
+static float lastPublishedLevelPct = NAN;
+static float lastPublishedDistanceCm = NAN;
+static unsigned long lastPublishedMs = 0;
 
 // Freeze detector: kandidat identik berulang-ulang = sensor/macut mencurigakan.
 static bool hasPrevCandidate = false;
@@ -1508,7 +1537,6 @@ static void publishLevel() {
   char levelBuf[20] = "null";
   char distBuf[20] = "null";
   char heightBuf[20] = "null";
-  char candBuf[20] = "null";
   char spreadBuf[20] = "null";
   char volBuf[20] = "null";
   char vinBuf[20] = "null";
@@ -1551,34 +1579,32 @@ static void publishLevel() {
   unsigned long epochSec =
       (ntpSynced && nowEpoch > 1700000000) ? (unsigned long)nowEpoch : 0UL;
   if (m.valid) {
-    snprintf(candBuf, sizeof(candBuf), "%.1f", m.candidateDistanceCm);
     snprintf(spreadBuf, sizeof(spreadBuf), "%.2f", m.spreadCm);
   }
 
-  char payload[1024];
+  // Payload ramping (hemat bandwidth/biaya broker): counter diagnostik lengkap
+  // tetap tersedia lewat /api/status dan log serial, tidak di setiap publish.
+  char payload[768];
   snprintf(payload, sizeof(payload),
-           "{\"device\":\"%s\",\"firmwareVersion\":\"%s\","
+           "{\"device\":\"%s\",\"firmwareVersion\":\"%s\",\"env\":\"%s\","
            "\"valid\":%s,\"stale\":%s,\"quality\":\"%s\",\"qualityScore\":%d,"
            "\"levelPercent\":%s,\"levelState\":\"%s\",\"sensorHealth\":\"%s\","
-           "\"distanceCm\":%s,\"candidateDistanceCm\":%s,"
+           "\"distanceCm\":%s,"
            "\"waterHeightCm\":%s,\"spreadCm\":%s,\"volumeLiter\":%s,\"tankCapacityLiters\":%.0f,"
-           "\"validSamples\":%d,\"totalSamples\":%d,\"inlierSamples\":%d,\"rejectedSamples\":%d,"
-           "\"tempC\":%.1f,\"tempSource\":\"assumed\","
+           "\"validSamples\":%d,\"totalSamples\":%d,"
+           "\"tempC\":%.1f,"
            "\"sensorEmptyCm\":%.0f,\"sensorFullCm\":%.0f,"
            "\"vinMv\":%s,\"vbatMv\":%s,\"chipTempC\":%.1f,"
            "\"epochSec\":%lu,\"ntpSynced\":%s,"
            "\"bootCount\":%lu,\"resetReason\":\"%s\",\"brownoutCount\":%lu,\"wdtCount\":%lu,\"panicCount\":%lu,"
-           "\"mqttConnects\":%lu,\"mqttFailures\":%lu,\"publishFailures\":%lu,\"publishIntervalMs\":%lu,"
-           "\"diagBursts\":%lu,\"diagInvalidBursts\":%lu,\"diagRejectedSamples\":%lu,"
-           "\"diagStepRejections\":%lu,\"diagSuspectedShifts\":%lu,\"consecutiveInvalid\":%lu,"
            "\"rssi\":%d,\"heapFree\":%lu,\"uptimeMs\":%lu}",
-           DEVICE_ID, FIRMWARE_VERSION,
+           DEVICE_ID, FIRMWARE_VERSION, APP_ENV,
            currentValid ? "true" : "false", stale ? "true" : "false",
            m.quality, m.qualityScore,
            levelBuf, levelState, sensorHealth,
-           distBuf, candBuf, heightBuf, spreadBuf, volBuf,
+           distBuf, heightBuf, spreadBuf, volBuf,
            (double)cfg.tankCapacityLiters,
-           m.validSamples, m.totalSamples, m.inlierSamples, m.rejectedSamples,
+           m.validSamples, m.totalSamples,
            (double)AIR_TEMP_CELSIUS,
            (double)calPoints[0].distanceCm,
            (double)calPoints[calPointCount - 1].distanceCm,
@@ -1587,11 +1613,6 @@ static void publishLevel() {
            (unsigned long)diagBootCount, resetReasonToString(gResetReason),
            (unsigned long)diagBrownoutCount, (unsigned long)diagWdtCount,
            (unsigned long)diagPanicCount,
-           (unsigned long)diagMqttConnects, (unsigned long)diagMqttFailures,
-           (unsigned long)diagPublishFailures, (unsigned long)publishIntervalMs,
-           (unsigned long)diagTotalBursts, (unsigned long)diagInvalidBursts,
-           (unsigned long)diagRejectedSamples, (unsigned long)diagStepRejections,
-           (unsigned long)diagSuspectedShifts, (unsigned long)consecutiveInvalidBursts,
            (int)WiFi.RSSI(), (unsigned long)ESP.getFreeHeap(), (unsigned long)millis());
   updateCrashBlackbox("publish");
 
@@ -1600,7 +1621,29 @@ static void publishLevel() {
     return;
   }
 
+#ifdef ENV_DEV
+  const bool shouldPublish = true;  // dev: tiap burst terlihat untuk debugging
+#else
+  // Prod hemat biaya broker: publish hanya saat berubah berarti / status berubah / heartbeat 60 dtk.
+  const bool levelChanged = hasStableDistance &&
+                            (!hasPublished || fabsf(levelPct - lastPublishedLevelPct) >= 0.5f ||
+                             fabsf(stableDistanceCm - lastPublishedDistanceCm) >= 1.0f);
+  const bool shouldPublish = !hasPublished || currentValid != lastPublishedValid ||
+                             stale != lastPublishedStale || levelChanged ||
+                             (burstEndMs - lastPublishedMs >= 60000UL);
+#endif
+  if (!shouldPublish) {
+    LOGD("MQTT", "Publish prod dilewati (hemat): level %.1f%% stabil, heartbeat 60 dtk.", levelPct);
+    return;
+  }
+
   if (mqtt.publish(cfg.mqttTopic.c_str(), payload, true)) {
+    hasPublished = true;
+    lastPublishedValid = currentValid;
+    lastPublishedStale = stale;
+    lastPublishedLevelPct = levelPct;
+    lastPublishedDistanceCm = hasStableDistance ? stableDistanceCm : NAN;
+    lastPublishedMs = millis();
     LOGD("MQTT", "Publish OK (%u byte) -> %s", (unsigned)strlen(payload), cfg.mqttTopic.c_str());
     if (currentValid) {
       digitalWrite(LED_PIN, HIGH);
@@ -1617,6 +1660,7 @@ static void publishLevel() {
 
 static unsigned long lastPublishMs = 0;
 static unsigned long lastMqttAttemptMs = 0;
+static unsigned long mqttBackoffMs = 5000;  // backoff eksponensial reconnect prod: 5 dtk -> maks 300 dtk
 static unsigned long lastWifiRetryMs = 0;
 static unsigned long wifiDownSinceMs = 0;
 static unsigned long lastDiagLogMs = 0;
@@ -2095,9 +2139,14 @@ void setup() {
 
   WiFi.setAutoReconnect(true);
 
-  if (MDNS.begin("toren-air")) {
+#ifdef ENV_DEV
+  const char *mdnsHost = "toren-air-dev";
+#else
+  const char *mdnsHost = "toren-air";
+#endif
+  if (MDNS.begin(mdnsHost)) {
     MDNS.addService("http", "tcp", 80);
-    LOGI("WEB", "mDNS aktif: http://toren-air.local/logs");
+    LOGI("WEB", "mDNS aktif: http://%s.local/logs", mdnsHost);
   } else {
     LOGW("WEB", "mDNS gagal dimulai (akses via IP tetap bisa).");
   }
@@ -2112,13 +2161,15 @@ void setup() {
   if (cfg.useTls()) {
     // Prototype: sertifikat tidak diverifikasi. Untuk produksi, muat CA EMQX Cloud di sini.
     secureClient.setInsecure();
+    secureClient.setHandshakeTimeout(15);
+    secureClient.setTimeout(10);
     mqtt.setClient(secureClient);
   } else {
     mqtt.setClient(plainClient);
   }
   mqtt.setServer(cfg.mqttHost.c_str(), cfg.mqttPort);
   mqtt.setBufferSize(1024);
-  mqtt.setKeepAlive(30);
+  mqtt.setKeepAlive(120);
   mqtt.setSocketTimeout(10);
   mqtt.setCallback(onMqttCommand);
   LOGI("BOOT", "Setup selesai. MQTT akan disambung di loop; OTA pertama dicek pada ~%lu dtk setelah boot, lalu tiap 6 jam.",
@@ -2151,27 +2202,46 @@ void loop() {
   wifiDownSinceMs = 0;
   updateNtpSync();
 
-  if (!mqtt.connected() && now - lastMqttAttemptMs >= 5000) {
+#ifndef ENV_DEV
+  // Prod saja: MQTT dengan backoff eksponensial (dev = lokal saja, tanpa MQTT).
+  if (!mqtt.connected() && now - lastMqttAttemptMs >= mqttBackoffMs) {
     lastMqttAttemptMs = now;
-    connectMqttOnce();
+    if (connectMqttOnce()) {
+      mqttBackoffMs = 5000;
+    } else {
+      mqttBackoffMs *= 2;
+      if (mqttBackoffMs > 300000UL) mqttBackoffMs = 300000UL;
+    }
   }
   if (mqtt.connected()) {
     mqtt.loop();
   }
+#endif
 
+#ifdef ENV_DEV
+  if (now - lastPublishMs >= publishIntervalMs) {
+    lastPublishMs = now;
+    publishLevel();  // dev: ukur + log lokal saja, payload tidak dikirim ke broker
+  }
+#else
   if (mqtt.connected() && now - lastPublishMs >= publishIntervalMs) {
     lastPublishMs = now;
     publishLevel();
   }
+#endif
 
   if (gWebServerActive) {
     server.handleClient();
   }
 
+#ifdef ENV_DEV
+  const bool otaDue = otaRequested && now >= otaEarliestMs;  // dev: OTA hanya manual via serial
+#else
   const bool otaDue = now >= otaEarliestMs &&
                       (otaRequested ||
                        (lastOtaCheckMs == 0 && now >= OTA_FIRST_CHECK_MS) ||
                        (lastOtaCheckMs > 0 && now - lastOtaCheckMs >= OTA_CHECK_INTERVAL_MS));
+#endif
   if (otaDue) {
     lastOtaCheckMs = now;
     otaRequested = false;

@@ -47,18 +47,28 @@ jobs:
       - name: Install PlatformIO
         run: pip install --upgrade platformio
 
-      - name: Build firmware
-        run: pio run
+      - name: Build firmware (prod + dev)
+        run: |
+          pio run -e esp32prod
+          pio run -e esp32dev
 
-      - name: Upload firmware artifact
+      - name: Upload prod firmware artifact (OTA)
         uses: actions/upload-artifact@v4
         with:
           name: firmware-bin
+          path: .pio/build/esp32prod/firmware.bin
+
+      - name: Upload dev firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-bin-dev
           path: .pio/build/esp32dev/firmware.bin
 
   android:
     name: Build Android APK (Capacitor)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -114,6 +124,25 @@ jobs:
         with:
           name: toren-level-apk
           path: web/android/app/build/outputs/apk/debug/app-debug.apk
+
+      # Artifact Actions selalu berupa ZIP (batasan GitHub). Untuk unduhan .apk
+      # langsung tanpa ZIP, APK dipublish sebagai asset GitHub Release bergulir.
+      - name: Publish direct .apk (rolling release latest-apk)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp web/android/app/build/outputs/apk/debug/app-debug.apk toren-level.apk
+          if gh release view latest-apk >/dev/null 2>&1; then
+            echo "Menimpa asset toren-level.apk di release latest-apk..."
+            gh release upload latest-apk toren-level.apk --clobber
+          else
+            gh release create latest-apk toren-level.apk \
+              --title "Latest APK" \
+              --notes "Rolling Android debug APK dari branch main (direct download, tanpa ZIP). Untuk versi bertag, lihat GitHub Releases v*." \
+              --prerelease
+          fi
+          echo "Direct APK: https://github.com/${GITHUB_REPOSITORY}/releases/download/latest-apk/toren-level.apk"
 
   release:
     name: GitHub Release (OTA firmware + APK)

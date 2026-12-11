@@ -250,6 +250,31 @@ body::before {
 .status-pill.device-simulated .status-dot { background: var(--system-orange); }
 
 .nav-clock { color: var(--secondary-label); font-variant-numeric: tabular-nums; }
+.env-badge {
+  font-size: 10.5px; font-weight: 800; letter-spacing: 0.06em;
+  padding: 3px 8px; border-radius: 999px; flex: none;
+  background: rgba(255, 149, 0, 0.18); color: #9a5a00;
+}
+.env-badge.prod { background: rgba(52, 199, 89, 0.18); color: #1d7a38; }
+@media (prefers-color-scheme: dark) {
+  .env-badge { color: #ffb340; }
+  .env-badge.prod { color: #7ee2a0; }
+}
+.apk-btn {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+  padding: 6px 13px; border-radius: 999px;
+  background: linear-gradient(180deg, #4aa8ff, var(--system-blue));
+  color: #fff; text-decoration: none;
+  font-size: 13px; font-weight: 700; letter-spacing: 0.01em;
+  box-shadow: 0 2px 10px rgba(0, 122, 255, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+  transition: filter 0.15s ease;
+}
+.apk-btn:hover { filter: brightness(1.07); }
+.apk-btn:focus-visible { outline: 2px solid var(--system-blue); outline-offset: 2px; }
+@media (max-width: 760px) {
+  .apk-btn { padding: 7px 10px; }
+  .apk-btn-label { display: none; }
+}
 .icon-btn {
   width: 32px; height: 32px;
   border-radius: 50%;

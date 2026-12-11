@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import mqtt from 'mqtt';
 
-const MQTT_WS_URL = (import.meta.env.VITE_MQTT_WS_URL || '').trim();
+// Dev (Vite dev server / localhost): MQTT dimatikan total -> mode simulasi lokal.
+// Prod (GitHub Pages / APK): MQTT aktif bila VITE_MQTT_WS_URL diisi (GitHub vars).
+const IS_DEV_SERVER = import.meta.env.DEV;
+const APP_ENV_LABEL = import.meta.env.MODE === 'production' ? 'PROD' : 'DEV';
+const MQTT_WS_URL = IS_DEV_SERVER ? '' : (import.meta.env.VITE_MQTT_WS_URL || '').trim();
 const MQTT_TOPIC = import.meta.env.VITE_MQTT_TOPIC || 'toren/level';
 const MQTT_USERNAME = import.meta.env.VITE_MQTT_USERNAME || '';
 const MQTT_PASSWORD = import.meta.env.VITE_MQTT_PASSWORD || '';
@@ -23,6 +27,9 @@ const GITHUB_REPO = (import.meta.env.VITE_GITHUB_REPO || '').trim();
 // UI gate for the OTA action only — this secret is visible in the JS bundle by
 // design of the request; real protection must come from broker ACL/GitHub.
 const OTA_PASSWORD = 'superadmin1';
+// Direct .apk (bukan ZIP artifact Actions): asset GitHub Release bergulir latest-apk.
+const APK_DOWNLOAD_URL =
+  'https://github.com/bnbcast/water-torrent-esp32/releases/download/latest-apk/toren-level.apk';
 
 // Mirrors the calibration defaults in src/main.cpp (used only in simulation mode).
 const SIM_EMPTY_CM = 120;
@@ -556,8 +563,9 @@ export default function App() {
     const client = mqtt.connect(MQTT_WS_URL, {
       username: MQTT_USERNAME || undefined,
       password: MQTT_PASSWORD || undefined,
-      reconnectPeriod: 3000,
+      reconnectPeriod: 10000,
       connectTimeout: 10000,
+      keepalive: 120,
     });
     mqttClientRef.current = client;
 
@@ -1009,6 +1017,19 @@ export default function App() {
           <button type="button" className="icon-btn" onClick={toggleFullscreen} title="Layar penuh" aria-label="Layar penuh">
             {Icons.expand}
           </button>
+          <span className={`env-badge ${APP_ENV_LABEL.toLowerCase()}`} title={IS_DEV_SERVER ? 'Development — localhost, MQTT mati (simulasi)' : 'Production'}>
+            {APP_ENV_LABEL}
+          </span>
+          {!IS_DEV_SERVER && (
+            <a
+              className="apk-btn"
+              href={APK_DOWNLOAD_URL}
+              title="Unduh aplikasi Android (.apk langsung, tanpa ZIP)"
+            >
+              {Icons.download}
+              <span className="apk-btn-label">APK</span>
+            </a>
+          )}
           <div className={`status-pill ${connection}`} role="status">
             <span className="status-dot" />
             {connLabel}

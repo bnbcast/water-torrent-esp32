@@ -23,6 +23,15 @@ web/                         dashboard Vite + React
 .github/workflows/ci-cd.yml  build firmware + web + APK, deploy Pages, rilis OTA/APK saat tag v*
 ```
 
+## Dev vs Prod (terpisah tegas)
+
+| Aspek | Dev | Prod |
+|---|---|---|
+| Web | `npm run dev` di localhost — **MQTT mati total**, mode simulasi lokal | GitHub Pages / APK — MQTT aktif ke EMQX Cloud |
+| Topik MQTT | tidak dipakai (label `toren-dev/…` saja) | `toren/level`, `toren/log`, `toren/cmd`, `toren/status` |
+| Firmware | `pio run -e esp32dev` — tanpa MQTT, cukup Serial + web LAN (`/logs`, `/api/status`), log DEBUG | `pio run -e esp32prod` (default) — MQTT hemat (publish saat berubah/heartbeat 60 dtk), log INFO, OTA terjadwal |
+| Badge UI | `DEV` oranye di navbar | `PROD` hijau di navbar |
+
 ## Kredensial: secrets.h + NVS (hotspot setup)
 
 Urutan prioritas konfigurasi: **NVS (hasil hotspot setup) > `src/secrets.h` > default kosong**.
@@ -126,6 +135,8 @@ cd android
 Butuh JDK 21 dan Android SDK 36 (compile/target SDK 36, minSdk 24). Ikon launcher droplet digenerate ulang kapan pun dengan `python scripts/generate-android-icons.py` (butuh Pillow).
 
 CI membangun APK debug yang sama di setiap push/PR (job **Build Android APK (Capacitor)**, Node 24 + JDK 21 + SDK 36) dan, untuk tag `v*`, APK itu ikut terunggah ke GitHub Release sebagai `toren-level.apk` (versi Android di-stamp dari tag). APK CI adalah debug-signed — aman untuk sideload/uji perangkat, bukan untuk Play Store. Untuk rilis Play Store, bangun `bundleRelease` dengan keystore upload-mu sendiri (file `*.keystore`/`keystore.properties` sudah di-gitignore).
+
+Catatan unduhan: artifact di halaman Actions selalu berupa ZIP (batasan GitHub). Untuk file `.apk` langsung tanpa ZIP, APK terbaru selalu terpublish di release bergulir: <https://github.com/bnbcast/water-torrent-esp32/releases/download/latest-apk/toren-level.apk> (diperbarui otomatis tiap push ke `main`).
 
 ## GitHub hosting + CI/CD
 
