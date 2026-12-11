@@ -30,6 +30,8 @@ const OTA_PASSWORD = 'superadmin1';
 // Direct .apk (bukan ZIP artifact Actions): asset GitHub Release bergulir latest-apk.
 const APK_DOWNLOAD_URL =
   'https://github.com/bnbcast/water-torrent-esp32/releases/download/latest-apk/toren-level.apk';
+// Web Serial (Chrome/Edge): hubungkan dashboard localhost langsung ke USB ESP32.
+const USB_SUPPORTED = typeof navigator !== 'undefined' && 'serial' in navigator;
 
 // Mirrors the calibration defaults in src/main.cpp (used only in simulation mode).
 const SIM_EMPTY_CM = 120;
@@ -418,6 +420,11 @@ export default function App() {
   const [logPaused, setLogPaused] = useState(false);
   const logPausedRef = useRef(false);
   const logViewportRef = useRef(null);
+  const [usbConnected, setUsbConnected] = useState(false);
+  const usbPortRef = useRef(null);
+  const usbReaderRef = useRef(null);
+  const usbWriterRef = useRef(null);
+  const usbConnectedRef = useRef(false);
   const [heroUnit, setHeroUnit] = useState('%');
   const [localCapacity, setLocalCapacity] = useState(() => {
     const v = Number(localStorage.getItem('toren-capacity') || 0);
@@ -550,7 +557,7 @@ export default function App() {
       ];
       let simLogIndex = 0;
       const logId = setInterval(() => {
-        pushLogText(simLogTexts[simLogIndex % simLogTexts.length]);
+        if (!usbConnectedRef.current) pushLogText(simLogTexts[simLogIndex % simLogTexts.length]);
         simLogIndex++;
       }, 3500);
 
@@ -628,6 +635,19 @@ export default function App() {
   const fakeUp = () => String(Date.now() % 1000000).padStart(6, '0');
 
   const deviceCommand = (label, cmd) => {
+    // USB terhubung: perintah dikirim langsung ke ESP32 lewat kabel USB.
+    if (usbConnectedRef.current && usbWriterRef.current) {
+      const data = new TextEncoder().encode(`${cmd}\n`);
+      usbWriterRef.current
+        .write(data)
+        .then(() =>
+          pushLogText(`[${fakeUp()}][INFO ][CMD ] ${label} terkirim via USB: ${cmd}`),
+        )
+        .catch(() =>
+          pushLogText(`[${fakeUp()}][WARN ][CMD ] ${label} gagal terkirim via USB.`),
+        );
+      return;
+    }
     const client = mqttClientRef.current;
     if (client && connection === 'connected') {
       client.publish(COMMAND_TOPIC, cmd, { qos: 0 }, (err) => {
@@ -664,6 +684,90 @@ export default function App() {
         [5200, `[${fakeUp()}][INFO ][OTA  ] Firmware baru tertulis utuh. Restart ke versi baru... (simulasi)`],
       ];
       steps.forEach(([delayMs, line]) => setTimeout(() => pushLogText(line), delayMs));
+    }
+  };
+
+  const disconnectUsb = async () => {
+    usbConnectedRef.current = false;
+    setUsbConnected(false);
+    try {
+      await usbReaderRef.current?.cancel();
+    } catch {
+      // reader sudah selesai
+    }
+    try {
+      usbReaderRef.current?.releaseLock();
+    } catch {
+      // lock sudah lepas
+    }
+    try {
+      usbWriterRef.current?.releaseLock();
+    } catch {
+      // lock sudah lepas
+    }
+    try {
+      await usbPortRef.current?.close();
+    } catch {
+      // port sudah tertutup
+    }
+    usbReaderRef.current = null;
+    usbWriterRef.current = null;
+    usbPortRef.current = null;
+    pushLogText(`[${fakeUp()}][INFO ][USB  ] USB serial terputus.`);
+  };
+
+  const connectUsb = async () => {
+    if (!USB_SUPPORTED) {
+      setPopup({
+        tone: 'warn',
+        title: 'USB tidak didukung browser',
+        message: 'Web Serial hanya tersedia di Chrome/Edge desktop. Buka halaman ini di Chrome/Edge lalu coba lagi.',
+      });
+      return;
+    }
+    try {
+      const port = await navigator.serial.requestPort();
+      await port.open({ baudRate: 115200 });
+      usbPortRef.current = port;
+      usbWriterRef.current = port.writable.getWriter();
+      usbConnectedRef.current = true;
+      setUsbConnected(true);
+      pushLogText(
+        `[${fakeUp()}][INFO ][USB  ] Terhubung ke USB serial 115200. Tombol Ping/Cek WiFi/Cek MQTT kini lewat kabel USB.`,
+      );
+      const reader = port.readable.getReader();
+      usbReaderRef.current = reader;
+      const decoder = new TextDecoder();
+      let buffer = '';
+      (async () => {
+        try {
+          for (;;) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let idx;
+            while ((idx = buffer.indexOf('\n')) >= 0) {
+              const line = buffer.slice(0, idx).trim();
+              buffer = buffer.slice(idx + 1);
+              if (line) pushLogText(line);
+            }
+          }
+        } catch (e) {
+          if (usbConnectedRef.current) {
+            pushLogText(`[${fakeUp()}][WARN ][USB  ] Koneksi USB terputus: ${e?.message || e}`);
+          }
+        } finally {
+          try {
+            reader.releaseLock();
+          } catch {
+            // lock sudah lepas
+          }
+        }
+      })();
+    } catch (e) {
+      if (e?.name !== 'NotFoundError') {
+        pushLogText(`[${fakeUp()}][WARN ][USB  ] Gagal terhubung USB: ${e?.message || e}`);
+      }
     }
   };
 
@@ -1179,6 +1283,16 @@ export default function App() {
               <span className="secondary-text log-topic">{MQTT_LOG_TOPIC}</span>
             </div>
             <div className="log-controls">
+              {USB_SUPPORTED && (
+                <button
+                  type="button"
+                  className={`pill-btn${usbConnected ? ' usb-on' : ''}`}
+                  onClick={usbConnected ? disconnectUsb : connectUsb}
+                  title="Hubungkan dashboard localhost langsung ke log USB ESP32 (Web Serial, Chrome/Edge)"
+                >
+                  {usbConnected ? 'USB Terhubung' : 'Hubungkan USB'}
+                </button>
+              )}
               <label className="log-search">
                 {Icons.search}
                 <input

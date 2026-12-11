@@ -616,6 +616,7 @@ body::before {
 }
 .pill-btn:hover { filter: brightness(1.05); }
 .pill-btn.copied { background: var(--system-blue); border-color: transparent; color: #fff; }
+.pill-btn.usb-on { background: var(--system-green); border-color: transparent; color: #fff; }
 .pill-btn { display: inline-flex; align-items: center; gap: 6px; }
 .pill-btn svg { flex: none; }
 .cmd-btn { font-weight: 600; }

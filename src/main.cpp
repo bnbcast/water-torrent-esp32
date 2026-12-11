@@ -1,4 +1,4 @@
-// ============================================================================
+ // ============================================================================
 // ESP32 Toren Air Level Monitor — Single-File Firmware v0.1.0-ota
 // Features: HC-SR04 waterproof-case on toren lid, robust 15-ping burst pipeline
 //           (median+MAD outlier rejection, tracking-gate, jump confirmation,
@@ -39,6 +39,7 @@
 #include <HTTPClient.h>
 #include <Update.h>
 #include <esp_system.h>
+#include <esp_task_wdt.h>
 #include <math.h>
 #include <stdarg.h>
 #include <string.h>
@@ -1304,6 +1305,7 @@ static bool downloadAndApplyUpdate(const String &url, int expectedSize) {
     int available = (int)stream->available();
     if (available <= 0) {
       delay(10);
+      esp_task_wdt_reset();  // unduhan OTA bisa berjalan lama: beri makan watchdog
       if (++idleChecks > 500) break;  // ~5 detik tanpa data: anggap putus
       continue;
     }
@@ -1323,6 +1325,7 @@ static bool downloadAndApplyUpdate(const String &url, int expectedSize) {
       break;
     }
     written += (size_t)r;
+    esp_task_wdt_reset();
     if (written >= nextLogAt || written == target) {
       LOGI("OTA", "Progres %u%% (%u/%d byte)", (unsigned)((written * 100) / target),
            (unsigned)written, expectedSize);
@@ -2208,7 +2211,13 @@ void loop() {
     return;
   }
   wifiDownSinceMs = 0;
+#ifdef ENV_DEV
   updateNtpSync();
+#else
+  // Prod: NTP/SNTP (UDP) hanya setelah MQTT TLS terhubung — menghindari race
+  // lwIP udp_new_ip_type yang teramati di hardware saat TLS connect bersamaan.
+  if (mqtt.connected()) updateNtpSync();
+#endif
 
 #ifndef ENV_DEV
   // Prod saja: MQTT dengan backoff eksponensial (dev = lokal saja, tanpa MQTT).
