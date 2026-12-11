@@ -152,6 +152,8 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download firmware artifact
         uses: actions/download-artifact@v4
         with:
@@ -179,11 +181,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+          if gh release view "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Release ${GITHUB_REF_NAME} sudah ada, menimpa asset firmware..."
-            gh release upload "${GITHUB_REF_NAME}" release-assets/firmware.bin release-assets/firmware.bin.sha256 release-assets/toren-level.apk --clobber
+            gh release upload "${GITHUB_REF_NAME}" release-assets/firmware.bin release-assets/firmware.bin.sha256 release-assets/toren-level.apk --clobber -R "${GITHUB_REPOSITORY}"
           else
-            gh release create "${GITHUB_REF_NAME}" \
+            gh release create "${GITHUB_REF_NAME}" -R "${GITHUB_REPOSITORY}" \
               release-assets/firmware.bin \
               release-assets/firmware.bin.sha256 \
               release-assets/toren-level.apk \
