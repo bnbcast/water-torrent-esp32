@@ -1253,7 +1253,7 @@ static int compareVersions(const int a[3], const int b[3]) {
 
 static bool downloadAndApplyUpdate(const String &url, int expectedSize) {
   LOGI("OTA", "Mengunduh firmware dari GitHub Releases...");
-  otaDownloadClient.setInsecure();  // prototype IPS; produksi: verifikasi CA GitHub
+  otaDownloadClient.useBuiltinCACertBundle();  // verifikasi CA GitHub (Mozilla bundle ESP32)
   HTTPClient http;
   http.setUserAgent(String(DEVICE_ID) + "/" + FIRMWARE_VERSION);
   http.setTimeout(15000);
@@ -1361,7 +1361,7 @@ static void checkGithubOta() {
   String url = "https://api.github.com/repos/" + cfg.githubOwner + "/" + cfg.githubRepo + "/releases/latest";
   LOGI("OTA", "Memeriksa %s/releases/latest (versi sekarang %s)...", url.c_str(), FIRMWARE_VERSION);
 
-  otaApiClient.setInsecure();  // prototype; produksi: verifikasi CA GitHub
+  otaApiClient.useBuiltinCACertBundle();  // verifikasi CA GitHub (Mozilla bundle ESP32)
   HTTPClient http;
   http.setUserAgent(String(DEVICE_ID) + "/" + FIRMWARE_VERSION);
   http.setTimeout(15000);
@@ -2167,8 +2167,8 @@ void setup() {
        WiFi.localIP().toString().c_str(), WiFi.localIP().toString().c_str());
 
   if (cfg.useTls()) {
-    // Prototype: sertifikat tidak diverifikasi. Untuk produksi, muat CA EMQX Cloud di sini.
-    secureClient.setInsecure();
+    // Verifikasi rantai sertifikat EMQX terhadap CA bundle bawaan ESP32 (Mozilla).
+    secureClient.useBuiltinCACertBundle();
     secureClient.setHandshakeTimeout(15);
     secureClient.setTimeout(10);
     mqtt.setClient(secureClient);

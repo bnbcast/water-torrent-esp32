@@ -101,9 +101,9 @@ Serial monitor juga command shell: `help`, `status`, `sensor`, `ota`, `ping <tek
 1. Atur `SECRET_GITHUB_OWNER/REPO` (atau lewat hotspot setup). Repo harus **publik** agar ESP32 bisa mengunduh tanpa token.
 2. Rilis = push tag: `git tag v0.2.0 && git push origin v0.2.0`. CI menimpa `FIRMWARE_VERSION` dari tag, build firmware, lalu membuat GitHub Release berisi `firmware.bin` (+ `.sha256`).
 3. ESP32 memeriksa `releases/latest` 20 detik setelah boot, lalu tiap 6 jam — atau kapan saja lewat MQTT `toren/cmd` berisi `{"action":"ota"}` / perintah serial `ota`. Tag lebih baru → unduh HTTPS → tulis partisi OTA → restart.
-4. Partisi `min_spiffs.csv` menyediakan dua slot app ~1,875 MB; firmware saat ini ~1,25 MB.
+4. Partisi `min_spiffs.csv` menyediakan dua slot app ~1,875 MB; firmware saat ini ~1,42 MB (72% slot, termasuk CA bundle).
 
-Catatan prototype: koneksi TLS (EMQX & GitHub) memakai sertifikat tidak diverifikasi (`setInsecure()`). Untuk produksi, muat CA yang benar.
+Koneksi TLS (EMQX & GitHub) **terverifikasi** terhadap Mozilla CA bundle bawaan ESP32 (`useBuiltinCACertBundle()`) — mencakup rantai DigiCert (EMQX), Sectigo (GitHub API), dan Let's Encrypt (host unduhan release). Tidak ada lagi `setInsecure()` di firmware.
 
 ## Dashboard (localhost dulu)
 
@@ -117,6 +117,19 @@ npm run dev                    # http://127.0.0.1:5173
 - URL browser EMQX memakai **WebSocket** (`wss://...:8084/mqtt` — salin dari konsol EMQX Cloud, jangan menebak port). Kredensial di bundle Vite bersifat publik: pakai user MQTT terbatas read/subscribe topik toren.
 - Tanpa `.env.local`, dashboard jalan **mode simulasi** (level + log contoh) supaya UI dan panel Log Serial bisa dites sebelum EMQX jadi.
 - Topik log diturunkan otomatis: `toren/level` → `toren/log`.
+
+### User dashboard terbatas (ACL) — langkah konsol EMQX
+
+Kredensial yang tertanam di bundle live saat ini adalah user perangkat. Untuk produksi publik, buat user khusus dashboard di konsol EMQX Cloud (menu Authentication/Authorization), **jangan** pakai kredensial yang sama dengan firmware:
+
+| Permission | Action | Topic |
+|---|---|---|
+| allow | subscribe | `toren/level` |
+| allow | subscribe | `toren/log` |
+| allow | subscribe | `toren/status` |
+| allow | publish | `toren/cmd` |
+
+Setelah user dashboard dibuat, set repo variables `VITE_MQTT_USERNAME` + `VITE_MQTT_PASSWORD` ke user baru itu, lalu redeploy (push commit kecil atau jalankan ulang workflow). Firmware tetap memakai user perangkat dari `secrets.h`. Catatan: kredensial dashboard tetap terlihat di bundle JS publik — ACL di atas itulah proteksi sebenarnya (tidak bisa publish level palsu atau mengakses topik lain).
 
 ## Android APK (Capacitor)
 
