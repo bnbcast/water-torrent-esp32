@@ -1,0 +1,11 @@
+{
+  "appId": "com.torenair.level",
+  "appName": "Level Toren",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false
+  }
+}

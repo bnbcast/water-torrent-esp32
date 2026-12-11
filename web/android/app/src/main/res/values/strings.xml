@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Level Toren</string>
+    <string name="title_activity_main">Level Toren</string>
+    <string name="package_name">com.torenair.level</string>
+    <string name="custom_url_scheme">com.torenair.level</string>
+</resources>

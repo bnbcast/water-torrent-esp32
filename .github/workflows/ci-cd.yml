@@ -1,0 +1,210 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  firmware:
+    name: Build firmware (PlatformIO)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stamp firmware version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          echo "Stamping FIRMWARE_VERSION=$TAG_VERSION from tag $GITHUB_REF_NAME"
+          sed -i -E "s/#define FIRMWARE_VERSION \".*\"/#define FIRMWARE_VERSION \"${TAG_VERSION}\"/" src/main.cpp
+          grep -m1 -n 'FIRMWARE_VERSION "' src/main.cpp
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.platformio
+            ~/.cache/pip
+          key: pio-${{ hashFiles('platformio.ini') }}
+          restore-keys: pio-
+
+      - name: Install PlatformIO
+        run: pip install --upgrade platformio
+
+      - name: Build firmware
+        run: pio run
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-bin
+          path: .pio/build/esp32dev/firmware.bin
+
+  android:
+    name: Build Android APK (Capacitor)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;36.0.0"
+
+      - name: Stamp Android version from tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          sed -i -E "s/versionCode [0-9]+/versionCode ${GITHUB_RUN_NUMBER}/" web/android/app/build.gradle
+          sed -i -E "s/versionName \"[^\"]+\"/versionName \"${TAG_VERSION}\"/" web/android/app/build.gradle
+          grep -n "versionCode\|versionName" web/android/app/build.gradle
+
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Build web
+        working-directory: web
+        env:
+          VITE_MQTT_WS_URL: ${{ vars.VITE_MQTT_WS_URL }}
+          VITE_MQTT_USERNAME: ${{ vars.VITE_MQTT_USERNAME }}
+          VITE_MQTT_PASSWORD: ${{ vars.VITE_MQTT_PASSWORD }}
+          VITE_MQTT_TOPIC: ${{ vars.VITE_MQTT_TOPIC }}
+        run: npm run build
+
+      - name: Sync Capacitor Android
+        working-directory: web
+        run: npx cap sync android
+
+      - name: Build debug APK
+        working-directory: web/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: toren-level-apk
+          path: web/android/app/build/outputs/apk/debug/app-debug.apk
+
+  release:
+    name: GitHub Release (OTA firmware + APK)
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [firmware, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download firmware artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: firmware-bin
+          path: release-assets
+
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: toren-level-apk
+          path: release-assets/android-apk
+
+      - name: Stage Android APK
+        run: |
+          cp release-assets/android-apk/app-debug.apk release-assets/toren-level.apk
+          ls -lh release-assets
+
+      - name: Checksum firmware
+        working-directory: release-assets
+        run: |
+          sha256sum firmware.bin | tee firmware.bin.sha256
+          ls -lh
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            echo "Release ${GITHUB_REF_NAME} sudah ada, menimpa asset firmware..."
+            gh release upload "${GITHUB_REF_NAME}" release-assets/firmware.bin release-assets/firmware.bin.sha256 release-assets/toren-level.apk --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              release-assets/firmware.bin \
+              release-assets/firmware.bin.sha256 \
+              release-assets/toren-level.apk \
+              --title "${GITHUB_REF_NAME}" \
+              --notes "OTA firmware ESP32 (asset firmware.bin) dan aplikasi Android (toren-level.apk, debug-signed untuk sideload). Perangkat dengan versi firmware lebih lama akan memperbarui otomatis saat memeriksa rilis terbaru."
+          fi
+
+  web:
+    name: Build web (Vite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Build web
+        working-directory: web
+        env:
+          # Runtime MQTT config is injected here from repository variables
+          # (Settings -> Secrets and variables -> Actions -> Variables).
+          # NOTE: VITE_ values are embedded in the JS bundle, so only put
+          # restricted, read/subscribe-only broker credentials here.
+          VITE_MQTT_WS_URL: ${{ vars.VITE_MQTT_WS_URL }}
+          VITE_MQTT_USERNAME: ${{ vars.VITE_MQTT_USERNAME }}
+          VITE_MQTT_PASSWORD: ${{ vars.VITE_MQTT_PASSWORD }}
+          VITE_MQTT_TOPIC: ${{ vars.VITE_MQTT_TOPIC }}
+        run: npm run build
+
+      - name: Upload Pages artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/dist
+
+  deploy:
+    name: Deploy web to GitHub Pages
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: web
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

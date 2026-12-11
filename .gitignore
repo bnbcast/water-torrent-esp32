@@ -1,0 +1,13 @@
+.pio/
+# Kredensial lokal ESP32 — hanya secrets.h.example yang boleh ter-commit
+/src/secrets.h
+# Android local signing / SDK paths (never commit)
+*.keystore
+keystore.properties
+web/android/local.properties
+web/node_modules/
+web/dist/
+web/.env.local
+web/.env*.local
+*.bin
+.DS_Store
