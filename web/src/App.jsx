@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import mqtt from 'mqtt';
 
-// Dev (Vite dev server / localhost): MQTT dimatikan total -> mode simulasi lokal.
-// Prod (GitHub Pages / APK): MQTT aktif bila VITE_MQTT_WS_URL diisi (GitHub vars).
+// Dev (Vite dev server / localhost): data REAL bila VITE_MQTT_WS_URL diisi
+// (.env.local) + log/perintah USB lewat bridge lokal; simulasi hanya bila kosong.
+// Prod (GitHub Pages / APK): MQTT dari GitHub vars, tanpa bridge USB.
 const IS_DEV_SERVER = import.meta.env.DEV;
 const APP_ENV_LABEL = import.meta.env.MODE === 'production' ? 'PROD' : 'DEV';
-const MQTT_WS_URL = IS_DEV_SERVER ? '' : (import.meta.env.VITE_MQTT_WS_URL || '').trim();
+const MQTT_WS_URL = (import.meta.env.VITE_MQTT_WS_URL || '').trim();
+const USB_BRIDGE_URL = 'ws://127.0.0.1:8787';
 const MQTT_TOPIC = import.meta.env.VITE_MQTT_TOPIC || 'toren/level';
 const MQTT_USERNAME = import.meta.env.VITE_MQTT_USERNAME || '';
 const MQTT_PASSWORD = import.meta.env.VITE_MQTT_PASSWORD || '';
@@ -425,6 +427,7 @@ export default function App() {
   const usbReaderRef = useRef(null);
   const usbWriterRef = useRef(null);
   const usbConnectedRef = useRef(false);
+  const bridgeWsRef = useRef(null);
   const [heroUnit, setHeroUnit] = useState('%');
   const [localCapacity, setLocalCapacity] = useState(() => {
     const v = Number(localStorage.getItem('toren-capacity') || 0);
@@ -482,6 +485,55 @@ export default function App() {
   useEffect(() => {
     const id = setInterval(() => setClockNow(new Date()), 1000);
     return () => clearInterval(id);
+  }, []);
+
+  // Dev saja: sambungkan ke bridge USB lokal (npm run dev:usb) untuk log + perintah asli.
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    let ws;
+    try {
+      ws = new WebSocket(USB_BRIDGE_URL);
+    } catch {
+      return;
+    }
+    bridgeWsRef.current = ws;
+    ws.onopen = () => {
+      const up = String(Date.now() % 1000000).padStart(6, '0');
+      pushLogText(`[${up}][INFO ][USB  ] Terhubung ke bridge USB lokal ${USB_BRIDGE_URL}`);
+    };
+    ws.onmessage = (ev) => {
+      let data;
+      try {
+        data = JSON.parse(ev.data);
+      } catch {
+        pushLogText(String(ev.data));
+        return;
+      }
+      if (data.type === 'log' && data.line) {
+        pushLogText(data.line);
+      } else if (data.type === 'status' && !usbPortRef.current) {
+        const on = Boolean(data.serialConnected);
+        usbConnectedRef.current = on;
+        setUsbConnected(on);
+      }
+    };
+    ws.onclose = () => {
+      if (bridgeWsRef.current === ws) bridgeWsRef.current = null;
+      if (!usbPortRef.current) {
+        usbConnectedRef.current = false;
+        setUsbConnected(false);
+      }
+    };
+    ws.onerror = () => {};
+    return () => {
+      try {
+        ws.close();
+      } catch {
+        // abaikan
+      }
+      if (bridgeWsRef.current === ws) bridgeWsRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -648,6 +700,12 @@ export default function App() {
         );
       return;
     }
+    // Bridge USB lokal (dev): perintah lewat kabel USB, responsnya log asli device.
+    if (bridgeWsRef.current && bridgeWsRef.current.readyState === 1) {
+      bridgeWsRef.current.send(JSON.stringify({ cmd }));
+      pushLogText(`[${fakeUp()}][INFO ][CMD ] ${label} terkirim via USB bridge: ${cmd}`);
+      return;
+    }
     const client = mqttClientRef.current;
     if (client && connection === 'connected') {
       client.publish(COMMAND_TOPIC, cmd, { qos: 0 }, (err) => {
@@ -688,6 +746,19 @@ export default function App() {
   };
 
   const disconnectUsb = async () => {
+    if (bridgeWsRef.current) {
+      const ws = bridgeWsRef.current;
+      bridgeWsRef.current = null;
+      usbConnectedRef.current = false;
+      setUsbConnected(false);
+      try {
+        ws.close();
+      } catch {
+        // socket sudah tertutup
+      }
+      pushLogText(`[${fakeUp()}][INFO ][USB  ] Bridge USB lokal terputus.`);
+      return;
+    }
     usbConnectedRef.current = false;
     setUsbConnected(false);
     try {

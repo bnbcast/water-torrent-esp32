@@ -131,6 +131,17 @@ Kredensial yang tertanam di bundle live saat ini adalah user perangkat. Untuk pr
 
 Setelah user dashboard dibuat, set repo variables `VITE_MQTT_USERNAME` + `VITE_MQTT_PASSWORD` ke user baru itu, lalu redeploy (push commit kecil atau jalankan ulang workflow). Firmware tetap memakai user perangkat dari `secrets.h`. Catatan: kredensial dashboard tetap terlihat di bundle JS publik — ACL di atas itulah proteksi sebenarnya (tidak bisa publish level palsu atau mengakses topik lain).
 
+### USB bridge lokal (dev)
+
+Dashboard dev bisa terhubung langsung ke ESP32 lewat kabel USB — log asli device tampil di panel Log Serial dan tombol Ping/Cek WiFi/Cek MQTT/Listrik/Sensor dikirim lewat USB, bukan simulasi:
+
+```powershell
+npm run dev        # terminal 1: dashboard http://127.0.0.1:5173
+npm run dev:usb    # terminal 2: bridge serial -> ws://127.0.0.1:8787 (auto-deteksi CH340, argumen opsional COMx)
+```
+
+Di Chrome/Edge desktop, tombol **Hubungkan USB** (Web Serial) juga tersedia sebagai jalur langsung browser tanpa bridge.
+
 ## Android APK (Capacitor)
 
 Web UI yang sama dibungkus jadi aplikasi Android lewat Capacitor (`web/android/`, app ID `com.torenair.level`).
