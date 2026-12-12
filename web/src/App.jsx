@@ -535,7 +535,18 @@ export default function App() {
     };
   }, []);
 
+  const simReadingRef = useRef(false);
+  const bridgeManualCloseRef = useRef(false);
+  const clearSimReadingIfPresent = () => {
+    if (!simReadingRef.current) return;
+    simReadingRef.current = false;
+    setReading(null);
+    setHistory([]);
+  };
+
   const pushReading = (r) => {
+    simReadingRef.current =
+      typeof r?.firmwareVersion === 'string' && r.firmwareVersion.includes('-sim');
     const now = new Date();
     setReading(r);
     setReceivedAt(now);
@@ -602,48 +613,63 @@ export default function App() {
   }, []);
 
   // Dev saja: sambungkan ke bridge USB lokal (npm run dev:usb) untuk log + perintah asli.
+  // Reconnect otomatis tiap 2 dtk bila socket mati (bridge restart / start belakangan);
+  // tidak reconnect setelah disconnect manual via tombol USB.
   useEffect(() => {
-    if (!import.meta.env.DEV) return;
-    let ws;
-    try {
-      ws = new WebSocket(USB_BRIDGE_URL);
-    } catch {
-      return;
-    }
-    bridgeWsRef.current = ws;
-    ws.onopen = () => {
-      setBridgeLink(true);
-      const up = String(Date.now() % 1000000).padStart(6, '0');
-      pushLogText(`[${up}][INFO ][USB  ] Terhubung ke bridge USB lokal ${USB_BRIDGE_URL}`);
-    };
-    ws.onmessage = (ev) => {
-      let data;
+    if (!import.meta.env.DEV) return undefined;
+    let ws = null;
+    let retryTimer = null;
+    let disposed = false;
+    const connect = () => {
+      if (disposed) return;
       try {
-        data = JSON.parse(ev.data);
+        ws = new WebSocket(USB_BRIDGE_URL);
       } catch {
-        pushLogText(String(ev.data));
+        retryTimer = setTimeout(connect, 2000);
         return;
       }
-      if (data.type === 'log' && data.line) {
-        pushLogText(data.line);
-      } else if (data.type === 'status' && !usbPortRef.current) {
-        const on = Boolean(data.serialConnected);
-        usbConnectedRef.current = on;
-        setUsbConnected(on);
-      }
+      bridgeWsRef.current = ws;
+      ws.onopen = () => {
+        setBridgeLink(true);
+        const up = String(Date.now() % 1000000).padStart(6, '0');
+        pushLogText(`[${up}][INFO ][USB  ] Terhubung ke bridge USB lokal ${USB_BRIDGE_URL}`);
+      };
+      ws.onmessage = (ev) => {
+        let data;
+        try {
+          data = JSON.parse(ev.data);
+        } catch {
+          pushLogText(String(ev.data));
+          return;
+        }
+        if (data.type === 'log' && data.line) {
+          pushLogText(data.line);
+        } else if (data.type === 'status' && !usbPortRef.current) {
+          const on = Boolean(data.serialConnected);
+          usbConnectedRef.current = on;
+          setUsbConnected(on);
+          if (on) clearSimReadingIfPresent();
+        }
+      };
+      ws.onclose = () => {
+        setBridgeLink(false);
+        if (bridgeWsRef.current === ws) bridgeWsRef.current = null;
+        if (!usbPortRef.current) {
+          usbConnectedRef.current = false;
+          setUsbConnected(false);
+        }
+        if (!disposed && !bridgeManualCloseRef.current) {
+          retryTimer = setTimeout(connect, 2000);
+        }
+      };
+      ws.onerror = () => {};
     };
-    ws.onclose = () => {
-      setBridgeLink(false);
-      if (bridgeWsRef.current === ws) bridgeWsRef.current = null;
-      if (!usbPortRef.current) {
-        usbConnectedRef.current = false;
-        setUsbConnected(false);
-      }
-    };
-    ws.onerror = () => {};
+    connect();
     return () => {
+      disposed = true;
+      if (retryTimer) clearTimeout(retryTimer);
       try {
-        ws.close();
+        ws?.close();
       } catch {
         // abaikan
       }
@@ -911,6 +937,7 @@ export default function App() {
   const disconnectUsb = async () => {
     if (bridgeWsRef.current) {
       const ws = bridgeWsRef.current;
+      bridgeManualCloseRef.current = true;
       bridgeWsRef.current = null;
       setBridgeLink(false);
       try {
@@ -969,6 +996,7 @@ export default function App() {
       usbWriterRef.current = port.writable.getWriter();
       usbConnectedRef.current = true;
       setUsbConnected(true);
+      clearSimReadingIfPresent();
       pushLogText(
         `[${fakeUp()}][INFO ][USB  ] Terhubung ke USB serial 115200. Tombol Ping/Cek WiFi/Cek MQTT kini lewat kabel USB.`,
       );

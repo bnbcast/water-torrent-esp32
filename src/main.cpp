@@ -764,7 +764,7 @@ static void startHotspotSetup() {
 
   LOGW("PORTAL", "=== HOTSPOT SETUP AKTIF ===");
   LOGW("PORTAL", "1) Hubungkan HP ke WiFi: %s (tanpa password)", apSsid.c_str());
-  LOGW("PORTAL", "2) Buka http://192.168.4.1 lalu isi WiFi + MQTT + GitHub OTA, tekan Simpan.");
+  LOGW("PORTAL", "2) Buka http://192.168.4.1 lalu isi WiFi + GitHub OTA (MQTT terkunci dari firmware, tampil read-only), tekan Simpan.");
   LOGW("PORTAL", "Log serial juga bisa dilihat di http://192.168.4.1/logs");
   LOGI("PORTAL", "ESP32 menunggu di mode setup sampai formulir disimpan...");
 
@@ -1733,7 +1733,7 @@ static void handleSerialCommand(char *line) {
   LOGI("CMD", "Perintah serial diterima: %s", line);
 
   if (strcmp(line, "help") == 0) {
-    LOGI("CMD", "Perintah: help | status | wifi [scan] | mqtt | power | time | sensor [test] | tank [liter|reset] | cal [show|empty|full|reset] | ota | ping [teks] | loglevel ERROR|WARN|INFO|DEBUG | restart");
+    LOGI("CMD", "Perintah: help | status | wifi [scan] | mqtt | power | time | sensor [test] | tank [liter|reset] | cal [show|empty|full|reset] | volcal [start <liter>|add|done [full]|show|reset] | ota | ping [teks] | loglevel ERROR|WARN|INFO|DEBUG | restart");
   } else if (strcmp(line, "status") == 0) {
     logPeriodicDiagnostics();
     LOGI("CMD", "WiFi: %s ssid='%s' ip=%s rssi=%d | MQTT: %s %s:%d topik=%s state=%d | "
@@ -1826,6 +1826,9 @@ static void handleSerialCommand(char *line) {
         LOGW("VOL", "Belum ada pengukuran stabil; jalankan 'sensor' dulu.");
       } else if (volPointCount >= 16) {
         LOGW("VOL", "Tabel penuh (16 titik). Kirim 'volcal done' untuk menyimpan.");
+      } else if (volPointCount > 0 && stableDistanceCm >= volPoints[volPointCount - 1].distanceCm) {
+        LOGW("VOL", "Ditolak: jarak %.1f cm harus lebih kecil dari titik sebelumnya (%.1f cm). Tuang lagi sampai permukaan naik, lalu coba lagi.",
+             stableDistanceCm, volPoints[volPointCount - 1].distanceCm);
       } else {
         volAddedLiters += volBucketLiters;
         volPoints[volPointCount] = {stableDistanceCm, volAddedLiters};

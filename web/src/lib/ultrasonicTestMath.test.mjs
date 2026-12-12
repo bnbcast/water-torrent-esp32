@@ -29,19 +29,20 @@ test('soundSpeedMs: 331.3 + 0.606*T, fallback 343 m/s', () => {
   approx(soundSpeedMs(28), 348.268, 1e-9); // ≈348.3 m/s
   approx(soundSpeedMs(20), 343.42, 1e-9);
   approx(soundSpeedMs(0), 331.3, 1e-9);
-  assert.equal(soundSpeedMs(null), 343);
-  assert.equal(soundSpeedMs(undefined), 343);
-  assert.equal(soundSpeedMs(NaN), 343);
-  assert.equal(soundSpeedMs(Infinity), 343);
-  assert.equal(soundSpeedMs('28'), 343);
+  approx(soundSpeedMs(null), 348.268, 1e-9);
+  approx(soundSpeedMs(undefined), 348.268, 1e-9);
+  approx(soundSpeedMs(NaN), 348.268, 1e-9);
+  approx(soundSpeedMs(Infinity), 348.268, 1e-9);
+  approx(soundSpeedMs('28'), 348.268, 1e-9);
 });
 
-test('echoTimeUs: round-trip µs at default 343 m/s and with temperature', () => {
-  // 2 * 0.632 / 343 * 1e6 ≈ 3685 µs; 2 * 0.20 / 343 * 1e6 ≈ 1166 µs.
-  approx(echoTimeUs(63.2), (2 * 0.632) / 343 * 1e6, 1e-9);
-  approx(echoTimeUs(63.2), 3685, 1); // rounded anchor (±1 µs)
-  approx(echoTimeUs(20), (2 * 0.2) / 343 * 1e6, 1e-9);
-  approx(echoTimeUs(20), 1166, 1);
+test('echoTimeUs: round-trip µs at firmware-default 28 °C and with temperature', () => {
+  // Default (no tempC) mirrors firmware AIR_TEMP_CELSIUS=28 → 348.268 m/s:
+  // 2 * 0.632 / 348.268 * 1e6 ≈ 3629 µs; 2 * 0.20 / 348.268 * 1e6 ≈ 1149 µs.
+  approx(echoTimeUs(63.2), (2 * 0.632) / 348.268 * 1e6, 1e-9);
+  approx(echoTimeUs(63.2), 3629, 1); // rounded anchor (±1 µs)
+  approx(echoTimeUs(20), (2 * 0.2) / 348.268 * 1e6, 1e-9);
+  approx(echoTimeUs(20), 1149, 1);
   // With a finite temperature the temperature-corrected speed is used.
   approx(echoTimeUs(63.2, 28), (2 * 0.632) / 348.268 * 1e6, 1e-9);
   assert.equal(echoTimeUs(0), 0);

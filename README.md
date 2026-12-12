@@ -31,6 +31,7 @@ web/                         dashboard Vite + React
 | Topik MQTT | tidak dipakai (label `toren-dev/…` saja) | `toren/level`, `toren/log`, `toren/cmd`, `toren/status` |
 | Firmware | `pio run -e esp32dev` — tanpa MQTT, cukup Serial + web LAN (`/logs`, `/api/status`), log DEBUG | `pio run -e esp32prod` (default) — MQTT hemat (publish saat berubah/heartbeat 60 dtk), log INFO, OTA terjadwal |
 | Badge UI | `DEV` oranye di navbar | `PROD` hijau di navbar |
+| Navigasi halaman | sama: hash `#ringkasan` (dashboard), `#/3d` (Tangki 3D), `#/ultrasonic` (Uji Ultrasonik) — rute hash sisi klien, bekerja di localhost/Pages/APK tanpa rewrite server | sama |
 
 ## Kredensial: secrets.h + NVS (hotspot setup)
 
@@ -80,7 +81,7 @@ Setiap publish = satu burst, bukan satu ping:
 
 Persen level saja sering tidak cukup — firmware dan dashboard mendukung estimasi volume isi:
 
-- **Dashboard:** preset kapasitas `250 ml`, `500 ml`, `1 L` … sampai `4000 L`, plus input manual desimal (0,25 L dst.) hingga 100.000 L. Nilai di bawah 1 L ditampilkan dalam ml (mis. `250 ml`), selebihnya dalam liter. Kapasitas dikirim ke firmware (`tank <liter>`) dan tersimpan di NVS.
+- **Dashboard:** preset kapasitas `250 ml`, `500 L`, `750 L`, `1000 L`, `1250 L`, `1500 L`, `2000 L`, `3000 L`, `4000 L`, plus input manual desimal (0,25 L / 0,5 L / 1 L dst.) hingga 100.000 L. Nilai di bawah 1 L ditampilkan dalam ml (mis. `250 ml`), selebihnya dalam liter. Kapasitas dashboard disimpan **lokal di browser** (`localStorage`, didahulukan atas nilai device) — tidak dikirim ke firmware; perintah firmware `tank <liter>` (via serial/MQTT manual) yang menyimpan kapasitas ke NVS device.
 - **Firmware `tank <liter>`:** set kapasitas 0–100000 L (0 = estimasi volume mati). Payload mengirim `volumeLiter` = persen × kapasitas dengan presisi `%.3f` dan `tankCapacityLiters` (juga `%.3f`) agar wadah kecil tetap terbaca akurat.
 - **Firmware `tank auto <diameterCm>`:** untuk toren silinder vertikal, kapasitas dihitung dari diameter (30–300 cm) × tinggi terkalibrasi kosong→penuh.
 - **Firmware `volcal` (kalibrasi tuang):** `volcal start <liter-ember>` (ember 1–200 L) → tuang per ember, `volcal add` tiap tuangan → `volcal done [full]` membangun tabel jarak→liter (maks. 16 titik, interpolasi piecewise-linear, tersimpan di NVS). Bila tabel ada, `volumeLiter` diambil dari tabel, bukan dari persen × kapasitas.
@@ -89,11 +90,11 @@ Payload MQTT (`toren/level`, retained):
 
 ```json
 {"device":"esp32-toren-01","firmwareVersion":"0.1.0","env":"prod","valid":true,"stale":false,
- "quality":"good","qualityScore":88,"levelPercent":42.5,"levelState":"siaga","sensorHealth":"good",
- "distanceCm":63.2,"waterHeightCm":56.8,"spreadCm":0.42,"volumeLiter":425.000,"tankCapacityLiters":1000.000,
+ "quality":"excellent","qualityScore":88,"levelPercent":56.8,"levelState":"normal","sensorHealth":"excellent",
+ "distanceCm":63.2,"waterHeightCm":56.8,"spreadCm":0.42,"volumeLiter":568.000,"tankCapacityLiters":1000.000,
  "validSamples":15,"totalSamples":15,"tempC":28.0,"sensorEmptyCm":120,"sensorFullCm":20,
  "vinMv":5012,"vbatMv":3871,"chipTempC":47.5,"epochSec":1730000000,"ntpSynced":true,
- "bootCount":128,"resetReason":"poweron","brownoutCount":2,"wdtCount":1,"panicCount":0,
+ "bootCount":128,"resetReason":"POWERON","brownoutCount":2,"wdtCount":1,"panicCount":0,
  "rssi":-54,"heapFree":198000,"uptimeMs":640000}
 ```
 
@@ -121,6 +122,19 @@ Panel **Simulasi 3D** memvisualisasikan posisi sensor, permukaan air, dan jangka
 
 Diameter kerucut (Ø) **bertambah sebanding jarak**: makin jauh permukaan air dari sensor, makin lebar pula sapuan di permukaan — inilah yang memicu peringatan pantulan dinding di atas pada toren sempit/tinggi.
 
+Sudut kerucut yang digambar adalah **sudut setengah 15° dari sumbu sensor (kerucut penuh 30°)**, sesuai spesifikasi HC-SR04 — bukan 7,5° (itu mengecilkan jejak cone 2× dan menunda peringatan dinding secara keliru). Jejak di permukaan: `Ø ≈ 0,54 × d` (`2·d·tan15°`):
+
+| d | Ø cone @15° |
+|---|---|
+| 20 cm (penuh, default) | ≈ 11 cm |
+| 100 cm | ≈ 54 cm |
+| 120 cm (kosong, default) | ≈ 64 cm |
+| 400 cm (maksimum) | ≈ 214 cm |
+
+Contoh peringatan dinding: toren Ø100 cm → peringatan terpicu saat `d > ≈131 cm`; Ø80 cm → `d > ≈105 cm` (sudah sebelum titik kosong default 120 cm); Ø50 cm → `d > ≈65 cm`. Peringatan hanya tampil bila diameter toren diketahui (diatur/diestimasi dari kapasitas) dan zona dalam jangkauan.
+
+Waktu echo bolak-balik: `t = 2d/c` dengan `c = 331,3 + 0,606·T` m/s (≈58 µs per cm pada 343 m/s; firmware memakai asumsi tetap 28 °C → 348,27 m/s, ≈57,4 µs/cm).
+
 **Penanda kalibrasi** `kosong` dan `penuh` menandai posisi permukaan air pada titik kalibrasi firmware (`sensorEmptyCm`/`sensorFullCm`, default `{120 cm, 0%}` → `{20 cm, 100%}` — lihat **Kalibrasi** di atas). Air di bawah penanda kosong atau di atas penanda penuh berarti level berada di luar rentang terkalibrasi.
 
 **Kontrol panel:**
@@ -140,6 +154,19 @@ Panel 3D di-muat *lazy* (chunk Three.js terpisah) dan hanya bila browser menduku
 | Live | Payload MQTT `toren/level` (produksi / dev dengan `VITE_MQTT_WS_URL` terisi) atau langsung dari ESP32 lewat USB bridge / Web Serial (dev) — jarak, level, dan volume asli perangkat |
 | Simulasi | Tidak ada perangkat/MQTT terhubung — dashboard memakai level contoh lokal agar panel 3D tetap bisa dites; **bukan** bacaan asli toren |
 
+#### Halaman Uji Ultrasonik (`#/ultrasonic`)
+
+Bangku uji skematis **sensor → papan target** untuk memeriksa zona buta, jejak cone, dan waktu echo — bukan permukaan air toren. Modul HC-SR04 digambar diperbesar agar terbaca; penggaris, papan target 60×60 cm, dan jarak digambar dalam cm sebenarnya. Cone yang meluber melewati papan pada jarak jauh (Ø cone = ukuran papan pada ≈112 cm; ≈214 cm pada 400 cm) adalah fisika yang benar, bukan error.
+
+| Kontrol | Fungsi |
+|---|---|
+| Mode **Live** | Posisi papan mengikuti `distanceCm` asli perangkat (atau simulasi lokal bila itu yang sedang tampil) |
+| Mode **Manual** + slider | Jarak target uji 10–400 cm diatur operator — murni visualisasi bangku, tidak mengirim perintah ke ESP32 dan tidak mengubah kalibrasi |
+| Tombol **Ping** | Animasi pulsa ultrasonik pergi ke papan lalu kembali sebagai echo |
+| **Sweep** | Lompat berurutan ke setpoint **10 → 50 → 100 → 200 → 300 → 400 cm**, lalu melingkar kembali ke 10 |
+
+Kartu HUD menampilkan jarak efektif, zona, waktu echo (µs, dari `tempC` payload — firmware selalu 28,0 °C), Ø cone di target, serta kualitas **live** dari sensor; mode Manual mengabaikan validitas sensor live (target sintetis selalu dianggap valid agar bangku tetap bisa dipakai tanpa echo).
+
 ### Logging di mana-mana
 
 Format satu baris: `[uptimeMs][LEVEL][TAG ] pesan`, level default `INFO` di prod dan `DEBUG` di dev.
@@ -157,15 +184,16 @@ Serial monitor juga command shell:
 |---|---|
 | `help` | daftar perintah |
 | `status` | ringkasan WiFi/MQTT/sensor/level |
-| `sensor` | diagnostik burst terakhir |
-| `wifi status` / `mqtt status` | status koneksi WiFi / MQTT (kredensial MQTT tidak ditampilkan) |
-| `power` | tegangan input/baterai (bila divider terpasang) + suhu chip |
+| `sensor` / `sensor test` | diagnostik burst terakhir / self-test burst |
+| `wifi` / `wifi scan` / `wifi status` | status WiFi / pindai jaringan (STA sesaat terganggu) / status WiFi |
+| `mqtt` / `mqtt status` | status koneksi MQTT (host/port/topik; kredensial tidak pernah ditampilkan) |
+| `power` / `listrik` | tegangan input/baterai (bila divider terpasang) + suhu chip |
 | `time` | paksa sinkronisasi NTP sekarang |
-| `tank <liter>` / `tank auto <diameterCm>` | atur kapasitas (0–100000 L / diameter 30–300 cm) |
-| `cal empty` / `cal full` | simpan pengukuran stabil sebagai titik kosong/penuh |
-| `volcal start <liter-ember>` / `volcal add` / `volcal done [full]` / `volcal show` / `volcal reset` | kalibrasi tuang jarak→liter |
+| `tank` / `tank <liter>` / `tank auto <diameterCm>` / `tank reset` | tampilkan kapasitas / atur kapasitas 0–100000 L / dari diameter 30–300 cm / reset ke 0 |
+| `cal` / `cal show` / `cal empty` / `cal full` / `cal reset` | tampilkan kalibrasi / titik aktif / simpan pengukuran stabil sebagai titik kosong/penuh / reset ke default |
+| `volcal start <liter-ember>` / `volcal add` / `volcal done [full]` / `volcal show` / `volcal reset` | kalibrasi tuang jarak→liter (`add` menolak jarak yang tidak lebih kecil dari titik sebelumnya) |
 | `ota` | periksa & unduh firmware terbaru dari GitHub Releases |
-| `ping <teks>` | balas `PONG` ke log MQTT (tes jalur perintah) |
+| `ping` / `ping <teks>` | log diagnostik / gema teks apa adanya dengan tag `PONG` ke log MQTT (tes jalur perintah) |
 | `loglevel ERROR\|WARN\|INFO\|DEBUG` | ubah level log runtime |
 | `restart` | restart ESP32 |
 
@@ -232,6 +260,8 @@ cd android
 ```
 
 Butuh JDK 21 dan Android SDK 36 (compile/target SDK 36, minSdk 24). Ikon launcher droplet digenerate ulang kapan pun dengan `python scripts/generate-android-icons.py` (butuh Pillow).
+
+> **Urutan build→sync→assemble wajib dijalankan utuh setiap perubahan web** (shortcut: `npm run android:apk`). Melewatkan `cap sync android` sesudah `npm run build` membuat APK berisi bundle lama dari `dist/` sebelumnya — di CI urutan ini sudah baku di job android.
 
 CI membangun APK debug yang sama di setiap push/PR (job **Build Android APK (Capacitor)**, Node 24 + JDK 21 + SDK 36) dan, untuk tag `v*`, APK itu ikut terunggah ke GitHub Release sebagai `toren-level.apk` (versi Android di-stamp dari tag). APK CI adalah debug-signed — aman untuk sideload/uji perangkat, bukan untuk Play Store. Untuk rilis Play Store, bangun `bundleRelease` dengan keystore upload-mu sendiri (file `*.keystore`/`keystore.properties` sudah di-gitignore).
 

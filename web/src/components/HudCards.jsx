@@ -7,6 +7,7 @@ import {
   levelFractionFromDistance,
   waterDistanceCm,
 } from './tank3dMath.js';
+import { formatLiterId } from '../lib/formatId.js';
 
 function clampNum(v, lo, hi) {
   return Math.min(hi, Math.max(lo, v));
@@ -18,8 +19,8 @@ function formatPercent(v) {
 }
 
 function formatLiter(v) {
-  if (!Number.isFinite(v)) return '—';
-  return `${v.toLocaleString('id-ID', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} L`;
+  // ml-aware + id-ID grouping, matching App formatVolume semantics.
+  return formatLiterId(v);
 }
 
 export default function HudCards({

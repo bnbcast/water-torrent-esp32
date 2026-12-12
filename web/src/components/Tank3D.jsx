@@ -12,6 +12,7 @@ import {
   waterDistanceCm,
   zoneForDistance,
 } from './tank3dMath.js';
+import { formatLiterId } from '../lib/formatId.js';
 
 // Scene units: 1 unit = 1 cm. The tank group is NOT scaled down; instead the
 // camera is framed for centimetre-scale distances (tank ~76-120 units tall),
@@ -45,7 +46,8 @@ function formatPercent(v) {
 }
 
 function formatLiter(v) {
-  return `${v.toLocaleString('id-ID', { maximumFractionDigits: 1 })} L`;
+  // ml-aware + id-ID grouping, matching App formatVolume semantics.
+  return formatLiterId(v);
 }
 
 /** Dispose geometries/materials (and any maps) under a Three.js object. */

@@ -13,13 +13,15 @@ export const MANUAL_MAX_CM = 400;
 /** Sweep setpoints, cm, stepped through in order. */
 export const SWEEP_SETPOINTS = [10, 50, 100, 200, 300, 400];
 
-const DEFAULT_SOUND_SPEED_MS = 343;
+// Firmware assumes AIR_TEMP_CELSIUS = 28 °C (348.268 m/s) with no fallback;
+// mirror that when tempC is absent instead of the generic 343 m/s (≈20 °C).
+const DEFAULT_SOUND_SPEED_MS = 348.268;
 const DEFAULT_ONE_WAY_MS = 900;
 
 /**
  * Speed of sound in air, m/s, from air temperature tempC (°C):
  *   331.3 + 0.606 * tempC
- * Falls back to 343 m/s (≈20 °C) when tempC is not a finite number.
+ * Falls back to the firmware-assumed 28 °C (348.268 m/s) when tempC is not a finite number.
  */
 export function soundSpeedMs(tempC) {
   return Number.isFinite(tempC) ? 331.3 + 0.606 * tempC : DEFAULT_SOUND_SPEED_MS;
@@ -28,7 +30,7 @@ export function soundSpeedMs(tempC) {
 /**
  * Round-trip echo time for a target at distanceCm (cm), in microseconds (µs):
  *   2 * (distanceCm / 100) / soundSpeed * 1e6
- * using soundSpeedMs(tempC) (343 m/s when tempC is omitted/non-finite).
+ * using soundSpeedMs(tempC) (firmware-assumed 28 °C when tempC is omitted/non-finite).
  * Returns null when distanceCm is not a finite number or is < 0, or when the
  * computed sound speed is not positive (absurd temperature input).
  */

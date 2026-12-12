@@ -166,7 +166,7 @@ wss.on('connection', (ws) => {
           ws.send(
             JSON.stringify({
               type: 'log',
-              line: `[000000][WARN ][USB  ] Gagal menulis ke serial: ${err.message}`,
+              line: `[000000][WARN ][USB  ] Gagal menulis ke serial (perintah tidak terkirim): ${err.message}`,
             }),
           );
         } else {
