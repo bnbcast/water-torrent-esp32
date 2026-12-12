@@ -1007,6 +1007,8 @@ export default function App() {
     : reading && reading.valid === false
       ? { label: 'Sensor belum dapat echo', tone: 'red' }
       : status;
+  const formatVolume = (v) =>
+    v == null ? '— L' : v < 1 ? `${Math.round(v * 1000)} ml` : `${v.toFixed(v < 10 ? 1 : 0)} L`;
   const effectiveCapacity = localCapacity || reading?.tankCapacityLiters || 0;
   const effectiveVolume =
     reading?.volumeLiter ??
@@ -1020,7 +1022,7 @@ export default function App() {
         : '-- cm'
       : heroUnit === 'L'
         ? effectiveVolume != null
-          ? `${effectiveVolume.toFixed(0)} L`
+          ? formatVolume(effectiveVolume)
           : '-- L'
         : reading?.levelPercent != null
           ? `${reading.levelPercent.toFixed(1)}%`
@@ -1051,7 +1053,7 @@ export default function App() {
   const autoFromDiameter = () => {
     const d = Number(diameterDraft);
     const span = (reading?.sensorEmptyCm ?? 120) - (reading?.sensorFullCm ?? 20);
-    if (!Number.isFinite(d) || d < 30 || d > 300 || span <= 10) {
+    if (!Number.isFinite(d) || d < 30 || d > 300 || span <= 2) {
       setPopup({
         tone: 'warn',
         title: 'Diameter tidak valid',
@@ -1087,14 +1089,15 @@ export default function App() {
       });
       return;
     }
-    const changed = Math.round(v) !== Math.round(localCapacity);
-    setLocalCapacity(Math.round(v));
-    localStorage.setItem('toren-capacity', String(Math.round(v)));
+    const rounded = Math.round(v * 100) / 100;
+    const changed = rounded !== Math.round((localCapacity || 0) * 100) / 100;
+    setLocalCapacity(rounded);
+    localStorage.setItem('toren-capacity', String(rounded));
     if (changed) {
       setPopup({
         tone: 'info',
         title: 'Kapasitas diperbarui',
-        message: `Kapasitas toren lokal sekarang ${Math.round(v)} liter. Estimasi volume dihitung ulang dari persen level.`,
+        message: `Kapasitas toren lokal sekarang ${formatVolume(rounded)}. Estimasi volume dihitung ulang dari persen level.`,
       });
     }
   };
@@ -1367,7 +1370,7 @@ export default function App() {
               aria-label="Ubah kapasitas toren"
               onClick={openCapacityEditor}
             >
-              {effectiveVolume != null ? `${effectiveVolume.toFixed(0)} L` : '— L'}
+              {effectiveVolume != null ? formatVolume(effectiveVolume) : '— L'}
               <span className="cap-edit-icon" aria-hidden="true">{Icons.edit}</span>
             </button>
           </div>
@@ -1743,8 +1746,8 @@ export default function App() {
               <h2>Kapasitas Toren</h2>
               <p className="sheet-text">
                 Volume sekarang:{' '}
-                <b>{effectiveVolume != null ? `${effectiveVolume.toFixed(0)} L` : 'belum diketahui'}</b>
-                {effectiveCapacity > 0 ? ` (kapasitas ${Math.round(effectiveCapacity)} L)` : ''}
+                <b>{effectiveVolume != null ? formatVolume(effectiveVolume) : 'belum diketahui'}</b>
+                {effectiveCapacity > 0 ? ` (kapasitas ${formatVolume(effectiveCapacity)})` : ''}
                 <br />
                 Pilih preset, hitung dari diameter, atau kalibrasi tuang bertingkat — bisa dikoreksi kapan saja.
               </p>
@@ -1753,8 +1756,8 @@ export default function App() {
               <input
                 id="cap-input"
                 type="number"
-                min="1"
-                step="10"
+                min="0.25"
+                step="0.25"
                 value={capDraft}
                 onChange={(e) => setCapDraft(e.target.value)}
                 onKeyDown={(e) => {
@@ -1764,14 +1767,14 @@ export default function App() {
                 autoFocus
               />
               <div className="cap-presets" role="group" aria-label="Preset kapasitas toren umum">
-                {[500, 750, 1000, 1250, 1500, 2000, 3000].map((p) => (
+                {[0.25, 500, 750, 1000, 1250, 1500, 2000, 3000, 4000].map((p) => (
                   <button
                     key={p}
                     type="button"
                     className={`pill-btn small cap-preset${Number(capDraft) === p ? ' selected' : ''}`}
                     onClick={() => setCapDraft(String(p))}
                   >
-                    {p} L
+                    {p < 1 ? '250 ml' : `${p} L`}
                   </button>
                 ))}
               </div>

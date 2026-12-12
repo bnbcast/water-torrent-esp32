@@ -500,7 +500,7 @@ static void loadConfig() {
     // Override kalibrasi NVS hanya untuk konfigurasi 2 titik agar tidak merusak
     // tabel multi-titik compile-time.
     if (calPointCount == 2 && !isnan(savedCalEmpty) && !isnan(savedCalFull) &&
-        savedCalEmpty > savedCalFull + 10.0f && savedCalFull >= 2.0f) {
+        savedCalEmpty > savedCalFull + 2.0f && savedCalFull >= 2.0f) {
       calPoints[0].distanceCm = savedCalEmpty;
       calPoints[1].distanceCm = savedCalFull;
       LOGI("CAL", "Kalibrasi NVS aktif: kosong=%.1f cm penuh=%.1f cm", savedCalEmpty, savedCalFull);
@@ -1567,9 +1567,9 @@ static void publishLevel() {
     snprintf(heightBuf, sizeof(heightBuf), "%.1f", height);
     float tableLiters = volumeForDistance(stableDistanceCm);
     if (!isnan(tableLiters)) {
-      snprintf(volBuf, sizeof(volBuf), "%.1f", tableLiters);
+      snprintf(volBuf, sizeof(volBuf), "%.3f", tableLiters);
     } else if (cfg.tankCapacityLiters > 0.0f) {
-      snprintf(volBuf, sizeof(volBuf), "%.1f", (level / 100.0f) * cfg.tankCapacityLiters);
+      snprintf(volBuf, sizeof(volBuf), "%.3f", (level / 100.0f) * cfg.tankCapacityLiters);
     }
   }
 
@@ -1601,7 +1601,7 @@ static void publishLevel() {
            "\"valid\":%s,\"stale\":%s,\"quality\":\"%s\",\"qualityScore\":%d,"
            "\"levelPercent\":%s,\"levelState\":\"%s\",\"sensorHealth\":\"%s\","
            "\"distanceCm\":%s,"
-           "\"waterHeightCm\":%s,\"spreadCm\":%s,\"volumeLiter\":%s,\"tankCapacityLiters\":%.0f,"
+           "\"waterHeightCm\":%s,\"spreadCm\":%s,\"volumeLiter\":%s,\"tankCapacityLiters\":%.3f,"
            "\"validSamples\":%d,\"totalSamples\":%d,"
            "\"tempC\":%.1f,"
            "\"sensorEmptyCm\":%.0f,\"sensorFullCm\":%.0f,"
@@ -1901,7 +1901,7 @@ static void handleSerialCommand(char *line) {
       float diameterCm = 0.0f;
       float usableHeightCm = calPoints[0].distanceCm - calPoints[calPointCount - 1].distanceCm;
       if (sscanf(line, "tank auto %f", &diameterCm) == 1 && diameterCm >= 30.0f &&
-          diameterCm <= 300.0f && usableHeightCm > 10.0f) {
+          diameterCm <= 300.0f && usableHeightCm > 2.0f) {
         float radiusCm = diameterCm / 2.0f;
         float liters = 3.14159265f * radiusCm * radiusCm * usableHeightCm / 1000.0f;
         cfg.tankCapacityLiters = liters;
@@ -1934,7 +1934,7 @@ static void handleSerialCommand(char *line) {
       } else if (strcmp(line, "cal empty") == 0) {
         float prev = calPoints[0].distanceCm;
         calPoints[0].distanceCm = stableDistanceCm;
-        if (calPointCount < 2 || calPoints[0].distanceCm <= calPoints[1].distanceCm + 10.0f) {
+        if (calPointCount < 2 || calPoints[0].distanceCm <= calPoints[1].distanceCm + 2.0f) {
           calPoints[0].distanceCm = prev;
           LOGW("CAL", "Ditolak: jarak kosong harus > titik penuh + 10 cm.");
         } else {
@@ -1946,7 +1946,7 @@ static void handleSerialCommand(char *line) {
         float prev = calPoints[last].distanceCm;
         calPoints[last].distanceCm = stableDistanceCm;
         if (calPointCount < 2 || stableDistanceCm < 2.0f ||
-            calPoints[0].distanceCm <= calPoints[last].distanceCm + 10.0f) {
+            calPoints[0].distanceCm <= calPoints[last].distanceCm + 2.0f) {
           calPoints[last].distanceCm = prev;
           LOGW("CAL", "Ditolak: jarak penuh harus >= 2 cm dan < titik kosong - 10 cm.");
         } else {
