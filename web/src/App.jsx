@@ -500,6 +500,40 @@ export default function App() {
   const mqttClientRef = useRef(null);
   const prevReadingKeyRef = useRef(null);
   const [view, navigate] = useHashView();
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  // Android hardware back (APK only): without a @capacitor/app listener the
+  // activity finishes on back even from #/3d pages. Walk WebView hash history
+  // when possible; on a cold deep-link page (no predecessor entry) replace to
+  // the dashboard root instead of exiting; at root, exit the app.
+  useEffect(() => {
+    let handle = null;
+    let cancelled = false;
+    (async () => {
+      try {
+        const core = await import('@capacitor/core');
+        if (cancelled || !core.Capacitor?.isNativePlatform()) return;
+        const { App: CapApp } = await import('@capacitor/app');
+        if (cancelled) return;
+        handle = await CapApp.addListener('backButton', ({ canGoBack }) => {
+          if (canGoBack) {
+            window.history.back();
+          } else if (isPageView(viewRef.current)) {
+            window.history.replaceState(null, '', '#ringkasan');
+            window.dispatchEvent(new HashChangeEvent('hashchange'));
+          } else {
+            CapApp.exitApp();
+          }
+        });
+      } catch {
+        // Plugin absent (web build) — browser/Pages back behavior unchanged.
+      }
+    })();
+    return () => {
+      cancelled = true;
+      handle?.remove();
+    };
+  }, []);
 
   const pushReading = (r) => {
     const now = new Date();
