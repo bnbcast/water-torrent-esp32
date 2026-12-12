@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "vite build",
+    "test": "node --test src/components/tank3dMath.test.mjs src/lib/benchMode.test.mjs src/lib/ultrasonicTestMath.test.mjs",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "dev:usb": "node server/usb-bridge.mjs",
     "cap:sync": "cap sync android",
@@ -16,7 +17,8 @@
     "@capacitor/core": "^8.6.3",
     "mqtt": "^5.10.1",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "three": "0.187.0"
   },
   "devDependencies": {
     "@capacitor/cli": "^8.6.3",

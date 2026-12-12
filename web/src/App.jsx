@@ -1,5 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Component, Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import mqtt from 'mqtt';
+import { useHashView } from './hooks/useHashView.js';
+import { VIEW_DASHBOARD, VIEW_TANK3D, VIEW_ULTRASONIC, isPageView } from './lib/viewRouter.js';
+import NoWebGLCard from './components/NoWebGLCard.jsx';
 
 // Dev (Vite dev server / localhost): data REAL bila VITE_MQTT_WS_URL diisi
 // (.env.local) + log/perintah USB lewat bridge lokal; simulasi hanya bila kosong.
@@ -77,6 +80,7 @@ function parsePayload(text) {
       vinMv: typeof data.vinMv === 'number' ? data.vinMv : null,
       vbatMv: typeof data.vbatMv === 'number' ? data.vbatMv : null,
       chipTempC: typeof data.chipTempC === 'number' ? data.chipTempC : null,
+      tempC: typeof data.tempC === 'number' ? data.tempC : null,
       bootCount: typeof data.bootCount === 'number' ? data.bootCount : null,
       brownoutCount:
         typeof data.brownoutCount === 'number' ? data.brownoutCount : null,
@@ -113,6 +117,7 @@ function parsePayload(text) {
           vinMv: null,
           vbatMv: null,
           chipTempC: null,
+          tempC: null,
           bootCount: null,
           brownoutCount: null,
           wdtCount: null,
@@ -409,6 +414,43 @@ function HistoryChart({ points }) {
   );
 }
 
+// Probe WebGL2 di chunk utama (tanpa import three): perangkat tanpa WebGL2
+// (WebView lama / Safari <15) tidak pernah mengunduh chunk 3D dan tetap
+// mendapat gauge 2D. Konteks probe segera dilepas agar tidak menghabiskan slot.
+const WEBGL2_OK = (() => {
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2');
+    if (gl) {
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+})();
+
+const Tank3D = lazy(() => import('./components/Tank3D.jsx'));
+const Tank3DPage = lazy(() => import('./pages/Tank3DPage.jsx'));
+const UltrasonicTestPage = lazy(() => import('./pages/UltrasonicTestPage.jsx'));
+
+// Boundary khusus panel 3D: kegagalan muat chunk three / throw saat init
+// tidak boleh menumbangkan dashboard (MQTT, gauge, log tetap jalan).
+class Tank3DErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { failed: false };
+  }
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (this.state.failed) return this.props.fallback;
+    return this.props.children;
+  }
+}
+
 export default function App() {
   const [reading, setReading] = useState(null);
   const [receivedAt, setReceivedAt] = useState(null);
@@ -431,6 +473,7 @@ export default function App() {
   const bridgeWsRef = useRef(null);
   const pendingCmdRef = useRef(null);  // perintah yang menunggu respons device (ack tracking)
   const [heroUnit, setHeroUnit] = useState('%');
+  const [tank3dAutoRotate, setTank3dAutoRotate] = useState(true);
   const [localCapacity, setLocalCapacity] = useState(() => {
     const v = Number(localStorage.getItem('toren-capacity') || 0);
     return Number.isFinite(v) && v > 0 ? v : 0;
@@ -456,6 +499,7 @@ export default function App() {
   const [otaStartedAt, setOtaStartedAt] = useState(0);
   const mqttClientRef = useRef(null);
   const prevReadingKeyRef = useRef(null);
+  const [view, navigate] = useHashView();
 
   const pushReading = (r) => {
     const now = new Date();
@@ -626,6 +670,7 @@ export default function App() {
           vinMv: 4990,
           vbatMv: 3870,
           chipTempC: 47.5,
+          tempC: 28,
           bootCount: 12,
           brownoutCount: 1,
           wdtCount: 0,
@@ -1055,6 +1100,19 @@ export default function App() {
     (effectiveCapacity > 0 && reading?.levelPercent != null
       ? (reading.levelPercent / 100) * effectiveCapacity
       : null);
+  // Diameter toren diturunkan dari kapasitas efektif + bentang kalibrasi
+  // (invers rumus silinder di autoFromDiameter); null bila kapasitas belum diatur.
+  const tankSpanCm = (reading?.sensorEmptyCm ?? 120) - (reading?.sensorFullCm ?? 20);
+  const tankDiameterCm =
+    effectiveCapacity > 0 && tankSpanCm > 2
+      ? 2 * Math.sqrt((effectiveCapacity * 1000) / (Math.PI * tankSpanCm))
+      : null;
+  const goDashboard = () => {
+    navigate(VIEW_DASHBOARD);
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      document.getElementById('ringkasan')?.scrollIntoView({ behavior: 'auto' });
+    }));
+  };
   const heroValue =
     heroUnit === 'cm'
       ? reading?.waterHeightCm != null
@@ -1271,10 +1329,12 @@ export default function App() {
         </div>
 
         <nav className="nav-links" aria-label="Navigasi halaman">
-          <a href="#ringkasan" className="nav-link active">{Icons.gauge}<span>Ringkasan</span></a>
+          <a href="#ringkasan" className={`nav-link${view === VIEW_DASHBOARD ? ' active' : ''}`} aria-current={view === VIEW_DASHBOARD ? 'page' : undefined}>{Icons.gauge}<span>Ringkasan</span></a>
           <a href="#riwayat" className="nav-link">{Icons.chart}<span>Riwayat</span></a>
           <a href="#logserial" className="nav-link">{Icons.terminal}<span>Log Serial</span></a>
           <a href="#perangkat" className="nav-link">{Icons.cpu}<span>Perangkat</span></a>
+          <a href="#/3d" className={`nav-link${view === VIEW_TANK3D ? ' active' : ''}`} aria-current={view === VIEW_TANK3D ? 'page' : undefined}>{Icons.droplet}<span>Tangki 3D</span></a>
+          <a href="#/ultrasonic" className={`nav-link${view === VIEW_ULTRASONIC ? ' active' : ''}`} aria-current={view === VIEW_ULTRASONIC ? 'page' : undefined}>{Icons.waves}<span>Uji Ultrasonik</span></a>
         </nav>
 
         <div className="nav-right">
@@ -1324,6 +1384,81 @@ export default function App() {
         <h1 className="sr-only">Level Air Toren</h1>
       </header>
 
+      {isPageView(view) ? (
+        <>
+          {view === VIEW_TANK3D ? (
+            WEBGL2_OK ? (
+              <Tank3DErrorBoundary
+                key="tank3d"
+                fallback={
+                  <div className="secondary-text">
+                    Halaman 3D gagal dimuat. Dashboard tetap berfungsi.{' '}
+                    <button type="button" className="pill-btn small" onClick={() => window.location.reload()}>
+                      Muat ulang
+                    </button>
+                  </div>
+                }
+              >
+                <Suspense fallback={<div className="secondary-text">Memuat visualisasi 3D…</div>}>
+                  <Tank3DPage
+                    levelPercent={reading?.levelPercent ?? null}
+                    distanceCm={reading?.distanceCm ?? null}
+                    sensorEmptyCm={reading?.sensorEmptyCm ?? 120}
+                    sensorFullCm={reading?.sensorFullCm ?? 20}
+                    valid={reading ? reading.valid : undefined}
+                    stale={reading?.stale ?? false}
+                    quality={reading?.quality ?? null}
+                    volumeLiter={effectiveVolume ?? null}
+                    tankCapacityLiters={effectiveCapacity || null}
+                    diameterCm={tankDiameterCm}
+                    autoRotate={tank3dAutoRotate}
+                    onBack={goDashboard}
+                    envLabel={APP_ENV_LABEL}
+                  />
+                </Suspense>
+              </Tank3DErrorBoundary>
+            ) : (
+              <main className="tp-page">
+                <NoWebGLCard levelPercent={reading?.levelPercent ?? null} distanceCm={reading?.distanceCm ?? null} />
+              </main>
+            )
+          ) : WEBGL2_OK ? (
+            <Tank3DErrorBoundary
+              key="ultrasonic"
+              fallback={
+                <div className="secondary-text">
+                  Halaman uji ultrasonik gagal dimuat. Dashboard tetap berfungsi.{' '}
+                  <button type="button" className="pill-btn small" onClick={() => window.location.reload()}>
+                    Muat ulang
+                  </button>
+                </div>
+              }
+            >
+              <Suspense fallback={<div className="secondary-text">Memuat bench ultrasonik…</div>}>
+                <UltrasonicTestPage
+                  distanceCm={reading?.distanceCm ?? null}
+                  levelPercent={reading?.levelPercent ?? null}
+                  sensorEmptyCm={reading?.sensorEmptyCm ?? 120}
+                  sensorFullCm={reading?.sensorFullCm ?? 20}
+                  valid={reading ? reading.valid : undefined}
+                  stale={reading?.stale ?? false}
+                  quality={reading?.quality ?? null}
+                  volumeLiter={effectiveVolume ?? null}
+                  tankCapacityLiters={effectiveCapacity || null}
+                  diameterCm={tankDiameterCm}
+                  tempC={reading?.tempC ?? null}
+                  onBack={goDashboard}
+                  envLabel={APP_ENV_LABEL}
+                />
+              </Suspense>
+            </Tank3DErrorBoundary>
+          ) : (
+            <main className="tp-page">
+              <NoWebGLCard levelPercent={reading?.levelPercent ?? null} distanceCm={reading?.distanceCm ?? null} />
+            </main>
+          )}
+        </>
+      ) : (
       <main className="main">
 
         <section id="ringkasan" className="hero-grid" aria-label="Ringkasan level">
@@ -1387,6 +1522,59 @@ export default function App() {
           <div className="card tank-card">
             <TankGauge levelPercent={reading?.levelPercent ?? null} />
           </div>
+        </section>
+
+        <section className="card tank3d-card" aria-label="Visualisasi 3D toren dan jangkauan ultrasonik">
+          <div className="card-header">
+            <h2>Visualisasi Toren 3D</h2>
+            <div className="header-actions">
+              <button
+                type="button"
+                className={`pill-btn small${tank3dAutoRotate ? ' usb-on' : ''}`}
+                aria-pressed={tank3dAutoRotate}
+                onClick={() => setTank3dAutoRotate((v) => !v)}
+                title="Putar kamera otomatis mengelilingi toren (seret untuk memutar manual)"
+              >
+                Putar otomatis
+              </button>
+            </div>
+          </div>
+          {WEBGL2_OK ? (
+            <Tank3DErrorBoundary
+              fallback={
+                <div className="secondary-text">
+                  Visualisasi 3D gagal dimuat di perangkat ini. Gauge 2D di atas tetap menampilkan level,
+                  jarak, dan volume.
+                </div>
+              }
+            >
+              <Suspense fallback={<div className="secondary-text">Memuat visualisasi 3D…</div>}>
+                <Tank3D
+                  levelPercent={reading?.levelPercent ?? null}
+                  distanceCm={reading?.distanceCm ?? null}
+                  sensorEmptyCm={reading?.sensorEmptyCm ?? 120}
+                  sensorFullCm={reading?.sensorFullCm ?? 20}
+                  valid={reading ? reading.valid : undefined}
+                  stale={reading?.stale ?? false}
+                  quality={reading?.quality ?? null}
+                  volumeLiter={effectiveVolume ?? null}
+                  tankCapacityLiters={effectiveCapacity || null}
+                  diameterCm={tankDiameterCm}
+                  autoRotate={tank3dAutoRotate}
+                />
+              </Suspense>
+            </Tank3DErrorBoundary>
+          ) : (
+            <div className="secondary-text">
+              Visualisasi 3D tidak tersedia — browser/perangkat ini tidak mendukung WebGL2. Gauge 2D di atas
+              tetap menampilkan level, jarak, dan volume.
+            </div>
+          )}
+          <p className="secondary-text">
+            Seret untuk memutar · gulir/cubit untuk zoom. Cone biru = pancaran HC-SR04 dari tutup toren; jarak
+            ultrasonik (cm) diukur dari sensor ke permukaan air — zona buta &lt; 2 cm, maksimum 400 cm.
+            Diameter toren pada model diperkirakan dari kapasitas yang diatur (bila ada).
+          </p>
         </section>
 
         <section className="card grouped stats-section" aria-label="Detail pengukuran">
@@ -1923,6 +2111,7 @@ export default function App() {
 
         <p className="footer-note">ESP32 + HC-SR04 · MQTT/EMQX Cloud · Monitoring saja (auto pompa menyusul)</p>
       </main>
+      )}
     </div>
   );
 }

@@ -99,6 +99,47 @@ Payload MQTT (`toren/level`, retained):
 
 `volumeLiter` bernilai `null` bila kapasitas belum diatur dan belum ada tabel `volcal`. Counter diagnostik lengkap tetap tersedia lewat `/api/status`.
 
+### Simulasi 3D toren & jangkauan ultrasonik
+
+Panel **Simulasi 3D** memvisualisasikan posisi sensor, permukaan air, dan jangkauan pancaran ultrasonik di dalam toren — untuk memahami apakah pemasangan HC-SR04 sudah aman atau terlalu dekat ke dinding/permukaan air:
+
+| Elemen panel | Arti |
+|---|---|
+| Toren transparan | Bentuk wadah; permukaan air di dalamnya mengikuti level terkini |
+| HC-SR04 di tutup atas | Sensor menghadap ke bawah, titik awal pengukuran jarak |
+| Kerucut pancaran (*beam cone*) | Area sapuan ultrasonik dari sensor menuju permukaan air |
+| Cincin echo | Titik pantulan pada permukaan air, searah jarak terukur terkini |
+
+**Cara membaca jangkauan (cm):**
+
+| Jarak sensor → permukaan air | Makna |
+|---|---|
+| `< 2 cm` | *Blind zone* — terlalu dekat, sensor tidak dapat mengukur dengan andal |
+| `2–400 cm` | Rentang ukur HC-SR04; jarak inilah yang dikonversi firmware menjadi persen level/volume |
+| `> 400 cm` | Di luar jangkauan maksimum sensor |
+| Peringatan pantulan dinding (`> 70%`) | Lebar kerucut di permukaan air sudah melebihi ~70% diameter toren — pantulan dari dinding berisiko mendominasi echo dan membuat bacaan kurang andal; pertimbangkan memasang sensor lebih ke tengah atau memilih toren/sensor dengan rentang lebih sesuai |
+
+Diameter kerucut (Ø) **bertambah sebanding jarak**: makin jauh permukaan air dari sensor, makin lebar pula sapuan di permukaan — inilah yang memicu peringatan pantulan dinding di atas pada toren sempit/tinggi.
+
+**Penanda kalibrasi** `kosong` dan `penuh` menandai posisi permukaan air pada titik kalibrasi firmware (`sensorEmptyCm`/`sensorFullCm`, default `{120 cm, 0%}` → `{20 cm, 100%}` — lihat **Kalibrasi** di atas). Air di bawah penanda kosong atau di atas penanda penuh berarti level berada di luar rentang terkalibrasi.
+
+**Kontrol panel:**
+
+| Kontrol | Fungsi |
+|---|---|
+| Drag (geser) | Orbit — mengelilingi toren untuk melihat dari berbagai sudut |
+| Scroll / pinch | Zoom — memperbesar/memperkecil tampilan |
+| Tombol **Putar otomatis** | Putaran kamera otomatis; matikan untuk memeriksa detail pada sudut tertentu |
+
+Panel 3D di-muat *lazy* (chunk Three.js terpisah) dan hanya bila browser mendukung WebGL2; bila tidak, gauge 2D tetap tampil dan dashboard tidak terganggu.
+
+**Sumber data:**
+
+| Mode | Sumber bacaan |
+|---|---|
+| Live | Payload MQTT `toren/level` (produksi / dev dengan `VITE_MQTT_WS_URL` terisi) atau langsung dari ESP32 lewat USB bridge / Web Serial (dev) — jarak, level, dan volume asli perangkat |
+| Simulasi | Tidak ada perangkat/MQTT terhubung — dashboard memakai level contoh lokal agar panel 3D tetap bisa dites; **bukan** bacaan asli toren |
+
 ### Logging di mana-mana
 
 Format satu baris: `[uptimeMs][LEVEL][TAG ] pesan`, level default `INFO` di prod dan `DEBUG` di dev.

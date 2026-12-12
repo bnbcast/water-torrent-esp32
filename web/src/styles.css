@@ -897,3 +897,358 @@ body::before {
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }
 }
+
+/* === Tank3D panel (3D torus... toren) === */
+/* Append-only. All colours/radii reuse the tokens above (system colours,
+   separator, segment/card materials, --radius-card); dark mode follows the
+   existing :root mechanisms (prefers-color-scheme + [data-theme]) for free.
+   Local --tank3d-* vars are scoped to .tank3d-root only. */
+.tank3d-root {
+  --tank3d-material: var(--card-bg-translucent);
+  --tank3d-ok: var(--system-green);
+  --tank3d-far: var(--system-orange);
+  --tank3d-blind: var(--system-red);
+  --tank3d-unknown: var(--secondary-label);
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  color: var(--label);
+}
+
+.tank3d-canvas-wrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  overflow: hidden;
+  background: var(--card-bg);
+  border: 1px solid var(--separator);
+  border-radius: var(--radius-card);
+  box-shadow: inset 0 1px 0 var(--card-highlight), 0 1px 2px var(--hairline-shadow);
+}
+
+.tank3d-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: grab;
+}
+.tank3d-canvas:active { cursor: grabbing; }
+.tank3d-canvas:focus-visible { outline: 2px solid var(--system-blue); outline-offset: -2px; }
+
+/* Floating readout stack over the canvas; text inside never takes taps. */
+.tank3d-overlay {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+  max-width: min(320px, calc(100% - 24px));
+  padding: 10px 12px;
+  border: 1px solid var(--separator);
+  border-radius: 14px;
+  background: var(--tank3d-material);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+  backdrop-filter: blur(16px) saturate(160%);
+  box-shadow: inset 0 1px 0 var(--card-highlight), 0 4px 16px var(--hairline-shadow);
+  pointer-events: none;
+}
+
+.tank3d-distance {
+  font-size: clamp(28px, 4vw, 38px);
+  font-weight: 800;
+  letter-spacing: -0.035em;
+  line-height: 1.05;
+  color: var(--label);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Zone pill, mirroring .chip: tinted material + status-coloured label/dot. */
+.tank3d-zone {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--secondary-label);
+  background: var(--segment-bg);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.tank3d-zone::before {
+  content: "";
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+.tank3d-zone.is-ok {
+  color: var(--tank3d-ok);
+  background: color-mix(in srgb, var(--tank3d-ok) 16%, transparent);
+}
+.tank3d-zone.is-blind {
+  color: var(--tank3d-blind);
+  background: color-mix(in srgb, var(--tank3d-blind) 16%, transparent);
+}
+.tank3d-zone.is-far {
+  color: var(--tank3d-far);
+  background: color-mix(in srgb, var(--tank3d-far) 18%, transparent);
+}
+.tank3d-zone.is-unknown {
+  color: var(--tank3d-unknown);
+  background: var(--segment-bg);
+}
+
+/* Stale/invalid marker, mirroring .env-badge. */
+.tank3d-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  line-height: 1.3;
+  color: var(--tank3d-far);
+  background: color-mix(in srgb, var(--tank3d-far) 18%, transparent);
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+/* Small translucent pill buttons (rotate toggle / reset view), top-right. */
+.tank3d-controls {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 4;
+  display: flex;
+  gap: 6px;
+  pointer-events: auto;
+}
+.tank3d-controls button {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border: 1px solid var(--separator);
+  border-radius: 999px;
+  background: var(--tank3d-material);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+  backdrop-filter: blur(16px) saturate(160%);
+  box-shadow: inset 0 1px 0 var(--card-highlight), 0 2px 10px var(--hairline-shadow);
+  color: var(--label);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, filter 0.15s ease;
+}
+.tank3d-controls button:hover { filter: brightness(1.05); }
+.tank3d-controls button[aria-pressed="true"],
+.tank3d-controls button.is-active {
+  background: var(--system-blue);
+  border-color: transparent;
+  color: #fff;
+}
+.tank3d-controls button:focus-visible { outline: 2px solid var(--system-blue); outline-offset: 2px; }
+.tank3d-controls button:disabled { opacity: 0.45; cursor: default; }
+
+.tank3d-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 10px;
+  transform: translateX(-50%);
+  z-index: 3;
+  max-width: calc(100% - 20px);
+  padding: 4px 11px;
+  border: 1px solid var(--separator);
+  border-radius: 999px;
+  background: var(--tank3d-material);
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  backdrop-filter: blur(12px) saturate(160%);
+  box-shadow: inset 0 1px 0 var(--card-highlight), 0 2px 10px var(--hairline-shadow);
+  color: var(--secondary-label);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+/* WebGL-unavailable / error state: centred message over a tinted ground. */
+.tank3d-fallback {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: grid;
+  place-items: center;
+  padding: 22px 18px;
+  text-align: center;
+  background: color-mix(in srgb, var(--segment-bg) 80%, var(--card-bg));
+  color: var(--secondary-label);
+  font-size: 14.5px;
+  line-height: 1.5;
+}
+.tank3d-fallback > * { max-width: 420px; }
+
+@media (max-width: 640px) {
+  .tank3d-canvas-wrap {
+    aspect-ratio: auto;
+    height: 256px;
+    min-height: 232px;
+  }
+  .tank3d-overlay {
+    top: 8px;
+    left: 8px;
+    gap: 6px;
+    max-width: calc(100% - 16px);
+    padding: 8px 10px;
+    border-radius: 12px;
+  }
+  .tank3d-distance { font-size: 26px; }
+  .tank3d-zone { padding: 3px 10px; font-size: 12px; }
+  .tank3d-badge { font-size: 10px; }
+  .tank3d-controls { top: 8px; right: 8px; }
+  .tank3d-controls button { padding: 4px 9px; font-size: 12px; }
+  .tank3d-hint { bottom: 8px; padding: 3px 9px; font-size: 11px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tank3d-overlay,
+  .tank3d-zone,
+  .tank3d-badge,
+  .tank3d-controls button,
+  .tank3d-hint {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* === Tank3D panel placement in dashboard grid (integration) ===
+   ≥640px .main is a 12-col grid; the 3D section spans full width below the
+   hero. Canvas height is bounded (not aspect-ratio) so a wide desktop does
+   not stretch it into a huge square. In fit-to-viewport mode (.main rows at
+   849-863) an extra auto row is inserted so chart/log rows shrink instead
+   of being pushed out of the 100dvh shell. */
+@media (min-width: 640px) {
+  .tank3d-card {
+    grid-column: 1 / -1;
+    min-height: 0;
+    overflow: hidden;
+    scroll-margin-top: 76px;
+  }
+  .tank3d-card .tank3d-canvas-wrap {
+    aspect-ratio: auto;
+    height: min(32vh, 300px);
+  }
+}
+
+@media (min-width: 640px) and (min-height: 620px) {
+  .main {
+    grid-template-rows: auto auto minmax(0, 0.75fr) minmax(0, 1fr) auto;
+  }
+  .tank3d-card .tank3d-canvas-wrap {
+    height: min(26vh, 240px);
+  }
+}
+
+/* === Navbar overlap + log viewport bound (append-only overrides) ===
+   Navbar ~1100-1400px: .brand-text had no min-width:0 (flex item) and the
+   nowrap title/subtitle no overflow clipping, so the subtitle spilled over
+   .nav-links; .nav-right was flex:none so .nav-topic could not shrink.
+   Let brand/topic ellipsise instead; .nav-links already scrolls internally
+   (overflow-x:auto, pills flex:none + nowrap) so nothing overlaps. */
+.brand-text { min-width: 0; }
+.brand-title,
+.brand-subtitle { overflow: hidden; text-overflow: ellipsis; }
+.nav-right { flex: 0 1 auto; min-width: 0; }
+.nav-topic {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 1280px) {
+  .nav-topic { display: none; }
+}
+
+/* Log: at >=640px the fit-grid row stretches .log-viewport (flex:1 in the
+   base rule) into a tall empty black box. Cap its height — overflow-y:auto
+   from the base rule is untouched, so scrolling is preserved — and, when
+   the only child is .log-empty (App.jsx log JSX), shrink+centre it. */
+@media (min-width: 640px) {
+  .log-viewport { max-height: 38vh; }
+  .log-viewport:has(> .log-empty) {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+  }
+  .log-viewport:has(> .log-empty) .log-empty { padding: 18px 8px; }
+}
+
+/* === Integrator fixes wave2: chart/stats stretch, overlay contrast,
+   navbar tiers, manual-theme hairline + color-scheme === */
+@media (min-width: 640px) {
+  .chart-empty {
+    flex: 1 1 auto;
+    display: grid;
+    place-items: center;
+    min-height: 120px;
+  }
+  .stats-section { display: flex; flex-direction: column; }
+  .stats-section .group-row { flex: 1; align-items: center; }
+}
+
+/* Overlay material near-opaque so DOM readouts keep AA contrast over the
+   bright lid/water through the transparent WebGL canvas (both themes). */
+.tank3d-root { --tank3d-material: rgba(255, 255, 255, 0.90); }
+@media (prefers-color-scheme: dark) {
+  .tank3d-root { --tank3d-material: rgba(20, 20, 24, 0.88); }
+}
+:root[data-theme="dark"] .tank3d-root { --tank3d-material: rgba(20, 20, 24, 0.88); }
+:root[data-theme="light"] .tank3d-root { --tank3d-material: rgba(255, 255, 255, 0.90); }
+
+/* Manual theme blocks omit --hairline-shadow (leaks OS value); supply it +
+   color-scheme so native widgets/scrollbars follow the manual toggle. */
+:root { color-scheme: light; }
+@media (prefers-color-scheme: dark) {
+  :root { color-scheme: dark; }
+}
+:root[data-theme="light"] { --hairline-shadow: rgba(0, 0, 0, 0.05); color-scheme: light; }
+:root[data-theme="dark"] { --hairline-shadow: rgba(0, 0, 0, 0.45); color-scheme: dark; }
+
+/* Navbar: prod content floor ~1438px; compress/hide progressively so pills
+   never clip or overlap the brand at 1100-1520px (supersedes earlier tiers). */
+@media (max-width: 1520px) {
+  .navbar { gap: 12px; padding-inline: 16px; }
+  .traffic-lights { display: none; }
+  .nav-links { gap: 2px; }
+  .nav-link { padding: 6px 10px; }
+  .nav-right { gap: 8px; }
+  .navbar .status-pill { padding: 5px 10px; }
+  .apk-btn { padding: 6px 10px; }
+}
+@media (max-width: 1440px) {
+  .nav-topic { display: none; }
+  .nav-right .status-pill[class*="device-"] { display: none; }
+}
+@media (max-width: 1180px) {
+  .nav-clock { display: none; }
+  .env-badge { display: none; }
+  .apk-btn-label { display: none; }
+}
