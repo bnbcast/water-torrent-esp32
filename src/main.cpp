@@ -344,8 +344,10 @@ static void logf(LogLevel lvl, const char *tag, const char *fmt, ...) {
                         (lvl == LogLevel::INFO && !periodicTag));
   if (forward) {
     unsigned long nowMs = millis();
-    bool throttled = (lvl == LogLevel::INFO && lastLogForwardMs > 0 &&
-                      nowMs - lastLogForwardMs < 250UL);
+    // CMD dikecualikan dari throttle: baris "Perintah serial diterima" adalah ack
+    // yang ditunggu dashboard untuk memastikan perintah benar-benar sampai.
+    bool throttled = (lvl == LogLevel::INFO && strcmp(tag, "CMD") != 0 &&
+                      lastLogForwardMs > 0 && nowMs - lastLogForwardMs < 250UL);
     if (!throttled) {
       lastLogForwardMs = nowMs;
       gPublishingLog = true;

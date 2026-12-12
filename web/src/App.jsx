@@ -429,6 +429,7 @@ export default function App() {
   const usbWriterRef = useRef(null);
   const usbConnectedRef = useRef(false);
   const bridgeWsRef = useRef(null);
+  const pendingCmdRef = useRef(null);  // perintah yang menunggu respons device (ack tracking)
   const [heroUnit, setHeroUnit] = useState('%');
   const [localCapacity, setLocalCapacity] = useState(() => {
     const v = Number(localStorage.getItem('toren-capacity') || 0);
@@ -469,6 +470,29 @@ export default function App() {
     if (logPausedRef.current) return;
     const entry = { ...parseLogLine(text), receivedAt: new Date() };
     setLogs((prev) => [...prev.slice(-299), entry]);
+    // Ack tracking: respons device untuk perintah yang baru dikirim.
+    const pending = pendingCmdRef.current;
+    if (!pending) return;
+    const failedAck = /tidak terkirim|gagal terkirim/i.test(text);
+    const acked =
+      failedAck ||
+      text.includes(`Perintah serial diterima: ${pending.cmd}`) ||
+      (entry.tag === 'PONG' && pending.cmd.startsWith('ping')) ||
+      (entry.tag === 'OTA' && pending.cmd === 'ota');
+    if (acked) {
+      clearTimeout(pending.timer);
+      pendingCmdRef.current = null;
+      const label = pending.label;
+      setTimeout(() => {
+        if (logPausedRef.current) return;
+        const up = String(Date.now() % 1000000).padStart(6, '0');
+        pushLogText(
+          failedAck
+            ? `[${up}][WARN ][CMD ] Bridge/gateway merespons kegagalan untuk ${label}.`
+            : `[${up}][INFO ][CMD ] Respons device diterima: ${label}`,
+        );
+      }, 0);
+    }
   };
 
   const toggleLogPaused = () => {
@@ -689,34 +713,73 @@ export default function App() {
 
   const fakeUp = () => String(Date.now() % 1000000).padStart(6, '0');
 
+  const clearPendingCmd = () => {
+    if (pendingCmdRef.current) {
+      clearTimeout(pendingCmdRef.current.timer);
+      pendingCmdRef.current = null;
+    }
+  };
+
+  // Lacak respons device: bila 15 dtk tidak ada log balasan, beri peringatan jelas
+  // di panel log (dan popup khusus untuk OTA) — perintah tidak hilang diam-diam.
+  const registerPendingCmd = (label, cmd) => {
+    clearPendingCmd();
+    pendingCmdRef.current = {
+      label,
+      cmd,
+      timer: setTimeout(() => {
+        if (!pendingCmdRef.current) return;
+        pendingCmdRef.current = null;
+        pushLogText(
+          `[${fakeUp()}][WARN ][CMD ] Tidak ada respons device untuk ${label} (${cmd}) dalam 15 detik — cek device online, topik cmd, atau kabel USB.`,
+        );
+        if (cmd === 'ota') {
+          setPopup({
+            tone: 'warn',
+            title: 'OTA tidak direspons',
+            message:
+              'Perangkat tidak mengirim log OTA dalam 15 detik. Pastikan ESP32 online dan terhubung ke broker, lalu coba lagi.',
+          });
+        }
+      }, 15000),
+    };
+  };
+
   const deviceCommand = (label, cmd) => {
     // USB terhubung: perintah dikirim langsung ke ESP32 lewat kabel USB.
     if (usbConnectedRef.current && usbWriterRef.current) {
+      registerPendingCmd(label, cmd);
       const data = new TextEncoder().encode(`${cmd}\n`);
       usbWriterRef.current
         .write(data)
         .then(() =>
           pushLogText(`[${fakeUp()}][INFO ][CMD ] ${label} terkirim via USB: ${cmd}`),
         )
-        .catch(() =>
-          pushLogText(`[${fakeUp()}][WARN ][CMD ] ${label} gagal terkirim via USB.`),
-        );
+        .catch(() => {
+          clearPendingCmd();
+          pushLogText(`[${fakeUp()}][WARN ][CMD ] ${label} gagal terkirim via USB.`);
+        });
       return;
     }
     // Bridge USB lokal (dev): perintah lewat kabel USB, responsnya log asli device.
     if (bridgeWsRef.current && bridgeWsRef.current.readyState === 1) {
+      registerPendingCmd(label, cmd);
       bridgeWsRef.current.send(JSON.stringify({ cmd }));
       pushLogText(`[${fakeUp()}][INFO ][CMD ] ${label} terkirim via USB bridge: ${cmd}`);
       return;
     }
     const client = mqttClientRef.current;
     if (client && connection === 'connected') {
-      client.publish(COMMAND_TOPIC, cmd, { qos: 0 }, (err) => {
-        pushLogText(
-          err
-            ? `[${fakeUp()}][WARN ][CMD ] ${label} gagal terkirim via MQTT: ${err.message}`
-            : `[${fakeUp()}][INFO ][CMD ] ${label} terkirim via MQTT -> ${COMMAND_TOPIC}: ${cmd}`,
-        );
+      registerPendingCmd(label, cmd);
+      client.publish(COMMAND_TOPIC, cmd, { qos: 1 }, (err) => {
+        if (err) {
+          clearPendingCmd();
+          pushLogText(`[${fakeUp()}][WARN ][CMD ] ${label} gagal terkirim via MQTT: ${err.message}`);
+        } else {
+          pushLogText(
+            `[${fakeUp()}][INFO ][CMD ] ${label} terkirim via MQTT (QoS1) -> ${COMMAND_TOPIC}: ${cmd} (menunggu respons device)`,
+          );
+        }
       });
       return;
     }
@@ -725,6 +788,7 @@ export default function App() {
       return;
     }
     pushLogText(`[${fakeUp()}][INFO ][CMD ] ${label} dijalankan (simulasi): ${cmd}`);
+    registerPendingCmd(label, cmd);
     if (cmd.startsWith('ping')) {
       pushLogText(`[${fakeUp()}][INFO ][PONG ] up=${Math.floor(performance.now())}ms heap=198000B rssi=-54 dBm (simulasi)`);
     } else if (cmd === 'wifi status') {
