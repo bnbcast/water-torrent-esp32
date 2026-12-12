@@ -467,32 +467,43 @@ export default function App() {
   };
 
   const pushLogText = (text) => {
-    if (logPausedRef.current) return;
     const entry = { ...parseLogLine(text), receivedAt: new Date() };
-    setLogs((prev) => [...prev.slice(-299), entry]);
-    // Ack tracking: respons device untuk perintah yang baru dikirim.
+    // Ack tracking diproses SEBELUM cek pause: respons device tetap membatalkan
+    // timer timeout meski panel sedang di-pause (barisnya sendiri tetap disembunyikan).
     const pending = pendingCmdRef.current;
-    if (!pending) return;
-    const failedAck = /tidak terkirim|gagal terkirim/i.test(text);
-    const acked =
-      failedAck ||
-      text.includes(`Perintah serial diterima: ${pending.cmd}`) ||
-      (entry.tag === 'PONG' && pending.cmd.startsWith('ping')) ||
-      (entry.tag === 'OTA' && pending.cmd === 'ota');
-    if (acked) {
-      clearTimeout(pending.timer);
-      pendingCmdRef.current = null;
-      const label = pending.label;
-      setTimeout(() => {
-        if (logPausedRef.current) return;
-        const up = String(Date.now() % 1000000).padStart(6, '0');
-        pushLogText(
-          failedAck
-            ? `[${up}][WARN ][CMD ] Bridge/gateway merespons kegagalan untuk ${label}.`
-            : `[${up}][INFO ][CMD ] Respons device diterima: ${label}`,
-        );
-      }, 0);
+    let ackFailed = false;
+    if (pending) {
+      ackFailed =
+        /tidak terkirim|gagal terkirim/i.test(text) &&
+        (entry.tag === 'USB' || text.includes(pending.label) || text.includes(pending.cmd));
+      const acked =
+        ackFailed ||
+        text.includes(`Perintah serial diterima: ${pending.cmd}`) ||
+        (entry.tag === 'PONG' && pending.cmd.startsWith('ping')) ||
+        (entry.tag === 'OTA' && pending.cmd === 'ota') ||
+        (entry.tag === 'WIFI' && pending.cmd.startsWith('wifi')) ||
+        (entry.tag === 'MQTT' && pending.cmd.startsWith('mqtt')) ||
+        (entry.tag === 'PWR' && pending.cmd === 'power') ||
+        (entry.tag === 'VOL' && pending.cmd.startsWith('volcal')) ||
+        (entry.tag === 'SENS' && pending.cmd === 'sensor');
+      if (acked) {
+        clearTimeout(pending.timer);
+        pendingCmdRef.current = null;
+        const label = pending.label;
+        const wasFailed = ackFailed;
+        setTimeout(() => {
+          if (logPausedRef.current) return;
+          const up = String(Date.now() % 1000000).padStart(6, '0');
+          pushLogText(
+            wasFailed
+              ? `[${up}][WARN ][CMD ] Bridge/gateway merespons kegagalan untuk ${label}.`
+              : `[${up}][INFO ][CMD ] Respons device diterima: ${label}`,
+          );
+        }, 0);
+      }
     }
+    if (logPausedRef.current) return;
+    setLogs((prev) => [...prev.slice(-299), entry]);
   };
 
   const toggleLogPaused = () => {
@@ -591,6 +602,8 @@ export default function App() {
       // Simulation mode: lets the localhost UI be exercised before EMQX credentials exist.
       let level = 64;
       const tick = () => {
+        // USB/bridge tersambung: bacaan simulasi berhenti total (tidak menimpa data asli).
+        if (usbConnectedRef.current || bridgeWsRef.current) return;
         level = clamp(level + (Math.random() - 0.47) * 3.2, 6, 95);
         const distanceCm = SIM_EMPTY_CM - ((level / 100) * (SIM_EMPTY_CM - SIM_FULL_CM));
         pushReading({
@@ -636,7 +649,7 @@ export default function App() {
       ];
       let simLogIndex = 0;
       const logId = setInterval(() => {
-        if (!usbConnectedRef.current) pushLogText(simLogTexts[simLogIndex % simLogTexts.length]);
+        if (!usbConnectedRef.current && !bridgeWsRef.current) pushLogText(simLogTexts[simLogIndex % simLogTexts.length]);
         simLogIndex++;
       }, 3500);
 
@@ -771,13 +784,13 @@ export default function App() {
     const client = mqttClientRef.current;
     if (client && connection === 'connected') {
       registerPendingCmd(label, cmd);
-      client.publish(COMMAND_TOPIC, cmd, { qos: 1 }, (err) => {
+      client.publish(MQTT_CMD_TOPIC, cmd, { qos: 1 }, (err) => {
         if (err) {
           clearPendingCmd();
           pushLogText(`[${fakeUp()}][WARN ][CMD ] ${label} gagal terkirim via MQTT: ${err.message}`);
         } else {
           pushLogText(
-            `[${fakeUp()}][INFO ][CMD ] ${label} terkirim via MQTT (QoS1) -> ${COMMAND_TOPIC}: ${cmd} (menunggu respons device)`,
+            `[${fakeUp()}][INFO ][CMD ] ${label} terkirim via MQTT (QoS1) -> ${MQTT_CMD_TOPIC}: ${cmd} (menunggu respons device)`,
           );
         }
       });
@@ -797,6 +810,10 @@ export default function App() {
       pushLogText(`[${fakeUp()}][INFO ][MQTT ] Status MQTT: terhubung broker=broker.emqxcloud.com:8883 topik=${MQTT_TOPIC} (simulasi)`);
     } else if (cmd === 'sensor') {
       pushLogText(`[${fakeUp()}][DEBUG][SENS ] burst valid=15/15 inlier=14 kandidat=54.6cm kualitas=good(88) (simulasi)`);
+    } else if (cmd === 'power') {
+      pushLogText(`[${fakeUp()}][INFO ][PWR  ] Kelistrikan: input=5.01 V baterai=3.87 V suhu-chip=47.5C (simulasi)`);
+    } else if (cmd.startsWith('volcal')) {
+      pushLogText(`[${fakeUp()}][INFO ][VOL  ] Kalibrasi tuang (simulasi): ${cmd}`);
     } else if (cmd === 'ota') {
       const steps = [
         [350, `[${fakeUp()}][INFO ][OTA  ] Memeriksa GitHub Releases... (simulasi)`],
@@ -817,14 +834,16 @@ export default function App() {
       const ws = bridgeWsRef.current;
       bridgeWsRef.current = null;
       setBridgeLink(false);
-      usbConnectedRef.current = false;
-      setUsbConnected(false);
       try {
         ws.close();
       } catch {
         // socket sudah tertutup
       }
       pushLogText(`[${fakeUp()}][INFO ][USB  ] Bridge USB lokal terputus.`);
+    }
+    if (!usbPortRef.current) {
+      usbConnectedRef.current = false;
+      setUsbConnected(false);
       return;
     }
     usbConnectedRef.current = false;
@@ -901,9 +920,30 @@ export default function App() {
           } catch {
             // lock sudah lepas
           }
+          if (usbPortRef.current === port) {
+            usbPortRef.current = null;
+            usbWriterRef.current = null;
+            usbReaderRef.current = null;
+            if (!bridgeWsRef.current) {
+              usbConnectedRef.current = false;
+              setUsbConnected(false);
+            }
+          }
         }
       })();
     } catch (e) {
+      if (usbPortRef.current) {
+        try {
+          await usbPortRef.current.close();
+        } catch {
+          // port sudah tertutup
+        }
+        usbPortRef.current = null;
+        usbWriterRef.current = null;
+        usbReaderRef.current = null;
+        usbConnectedRef.current = false;
+        setUsbConnected(false);
+      }
       if (e?.name !== 'NotFoundError') {
         pushLogText(`[${fakeUp()}][WARN ][USB  ] Gagal terhubung USB: ${e?.message || e}`);
       }
@@ -1428,12 +1468,11 @@ export default function App() {
               {(USB_SUPPORTED || IS_DEV_SERVER) && (
                 <button
                   type="button"
-                  disabled={bridgeLink && !usbConnected}
                   className={`pill-btn${usbConnected ? ' usb-on' : ''}`}
-                  onClick={usbConnected ? disconnectUsb : connectUsb}
+                  onClick={usbConnected || bridgeLink ? disconnectUsb : connectUsb}
                   title={
                     bridgeLink && !usbConnected
-                      ? 'Bridge USB lokal terhubung — menunggu ESP32 tercolok (auto-retry)'
+                      ? 'Bridge USB lokal terhubung, ESP belum tercolok — klik untuk memutus bridge'
                       : 'Hubungkan dashboard ke log USB ESP32 (bridge lokal / Web Serial Chrome/Edge)'
                   }
                 >

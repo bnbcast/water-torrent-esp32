@@ -27,21 +27,26 @@ web/                         dashboard Vite + React
 
 | Aspek | Dev | Prod |
 |---|---|---|
-| Web | `npm run dev` di localhost — **MQTT mati total**, mode simulasi lokal | GitHub Pages / APK — MQTT aktif ke EMQX Cloud |
+| Web | `npm run dev` di localhost — mode simulasi lokal bila `VITE_MQTT_WS_URL` di `.env.local` kosong; bila diisi, MQTT aktif juga di dev (badge tetap `DEV`). Alternatif data asli: USB bridge (lihat bawah) | GitHub Pages / APK — MQTT aktif ke EMQX Cloud |
 | Topik MQTT | tidak dipakai (label `toren-dev/…` saja) | `toren/level`, `toren/log`, `toren/cmd`, `toren/status` |
 | Firmware | `pio run -e esp32dev` — tanpa MQTT, cukup Serial + web LAN (`/logs`, `/api/status`), log DEBUG | `pio run -e esp32prod` (default) — MQTT hemat (publish saat berubah/heartbeat 60 dtk), log INFO, OTA terjadwal |
 | Badge UI | `DEV` oranye di navbar | `PROD` hijau di navbar |
 
 ## Kredensial: secrets.h + NVS (hotspot setup)
 
-Urutan prioritas konfigurasi: **NVS (hasil hotspot setup) > `src/secrets.h` > default kosong**.
+Prioritas konfigurasi **berbeda per kelompok**:
+
+- **WiFi & GitHub OTA:** NVS (hasil hotspot setup) > `src/secrets.h` > default kosong — bisa diganti runtime tanpa reflash.
+- **MQTT (host, port, user, password, topik): TERKUNCI ke `src/secrets.h` saat build.** Firmware tidak pernah membaca MQTT dari NVS dan halaman hotspot setup hanya menampilkannya read-only — tidak ada setting runtime mana pun yang bisa mengubah server MQTT. Ganti hanya dengan mengubah `secrets.h` lalu reflash.
 
 1. Salin template lalu isi hanya di file lokal:
    `cp src/secrets.h.example src/secrets.h` — `secrets.h` sudah di `.gitignore`.
 2. Isi `SECRET_WIFI_SSID/PASSWORD`, `SECRET_MQTT_HOST/PORT/USER/PASSWORD`, `SECRET_GITHUB_OWNER/REPO`.
-3. Reflash sekali. Boot berikutnya ESP32 memakai WiFi dari secrets/NVS.
+3. Reflash sekali. Boot berikutnya ESP32 memakai WiFi dari secrets/NVS dan MQTT dari secrets.h.
 
-**Hotspot setup otomatis:** bila belum ada WiFi tersimpan (NVS kosong & secrets kosong) atau WiFi tersimpan gagal dihubungi dalam 15 detik saat boot, ESP32 menyalakan AP `Toren-Air-Setup-XXXX` + captive portal `http://192.168.4.1`. Isi WiFi, MQTT/EMQX, dan GitHub OTA di halaman itu → **tersimpan ke NVS** → ESP32 restart dan langsung terhubung. Tombol “Hapus tersimpan” mengembalikan ke mode setup. Mengganti `secrets.h` tanpa menghapus NVS tidak menimpa nilai tersimpan.
+Di CI, `src/secrets.h` firmware **digenerate otomatis** dari repo variables `VITE_MQTT_WS_URL` (hostnya diturunkan dari URL itu, port firmware selalu 8883/TLS), `VITE_MQTT_USERNAME`, `VITE_MQTT_PASSWORD`, `VITE_GITHUB_OWNER`, `VITE_GITHUB_REPO` — jadi firmware rilis dan dashboard web selalu memakai kredensial EMQX yang sama. WiFi di CI sengaja placeholder: WiFi tetap provisioning runtime lewat hotspot setup per perangkat.
+
+**Hotspot setup otomatis:** bila belum ada WiFi tersimpan (NVS kosong & secrets kosong) atau WiFi tersimpan gagal dihubungi dalam 15 detik saat boot, ESP32 menyalakan AP `Toren-Air-Setup-XXXX` + captive portal `http://192.168.4.1`. Isi WiFi dan GitHub OTA di halaman itu → **tersimpan ke NVS** → ESP32 restart dan langsung terhubung (MQTT langsung memakai kredensial build-time). Tombol “Hapus tersimpan” mengembalikan ke mode setup. Mengganti `secrets.h` tanpa menghapus NVS tidak menimpa WiFi/GitHub tersimpan — tetapi MQTT selalu mengikuti `secrets.h` pada build terakhir.
 
 ## Firmware: wiring & build
 
@@ -50,7 +55,8 @@ HC-SR04: VCC -> 5V | TRIG -> GPIO13 | ECHO -> GPIO14 LEWAT divider 1k/2k (sensor
 ```
 
 ```powershell
-pio run                                        # build -> .pio/build/esp32dev/firmware.bin
+pio run                                        # build env default (esp32prod) -> .pio/build/esp32prod/firmware.bin
+pio run -e esp32dev                            # build dev -> .pio/build/esp32dev/firmware.bin
 pio run --target upload --upload-port COM3     # sesuaikan port ESP32 kamu
 pio device monitor                             # serial log 115200
 ```
@@ -65,27 +71,37 @@ Setiap publish = satu burst, bukan satu ping:
 - Sampel timeout, jarak <2 cm / >400 cm, atau lebih jauh dari titik kosong +15 cm → invalid.
 - Outlier (cipratan, pantulan dinding, busa) dibuang dengan **median + MAD**; bila level stabil sudah ada, sampel di luar *tracking gate* (±4–15 cm dari level terakhir) diabaikan dulu.
 - Lonjakan mustahil dalam satu interval ditahan sampai **terkonfirmasi 3 burst** (serangga lewat/sensor bergeser tidak langsung mengubah level; pergeseran permanen tetap diterima dan ditandai di log).
-- `quality`/`qualityScore`/`spreadCm` dan counter diagnostik ikut di payload; burst tanpa echo valid menerbitkan `valid:false` (+ level terakhir sebagai `stale:true`), bukan level karangan.
+- `quality`/`qualityScore`/`spreadCm` ikut di payload; counter diagnostik lengkap (burst/sample/step-rejection) tersedia lewat `/api/status` dan log serial, tidak di setiap publish (payload hemat bandwidth). Burst tanpa echo valid menerbitkan `valid:false` (+ level terakhir sebagai `stale:true`), bukan level karangan.
 - Kompensasi suhu memakai rumus kecepatan suara `331,3 + 0,606·T` dengan `AIR_TEMP_CELSIUS` (asumsi 28 °C — tiap 10 °C meleset ~1,8% jarak; sesuaikan dengan kondisi toren atau tambahkan sensor suhu nanti).
 
-**Kalibrasi** di `CALIBRATION_POINTS` (`src/main.cpp`): pasangan (jarak sensor→air, persen level) terurut dari toren kosong ke penuh aman. Default dua titik `{120 cm, 0%}` → `{20 cm, 100%}`. Toren silinder cukup dua titik; toren mengerucut tambahkan titik tengah agar persennya terhadap volume akurat. Persen di sini adalah persen dari rentang kosong→penuh-aman yang dikalibrasi.
+**Kalibrasi** di `DEFAULT_CAL_POINTS` (`src/main.cpp`): pasangan (jarak sensor→air, persen level) terurut dari toren kosong ke penuh aman. Default dua titik `{120 cm, 0%}` → `{20 cm, 100%}`. Toren silinder cukup dua titik; toren mengerucut tambahkan titik tengah agar persennya terhadap volume akurat. Persen di sini adalah persen dari rentang kosong→penuh-aman yang dikalibrasi. Titik kosong/penuh juga bisa ditimpa runtime dari serial/MQTT (`cal empty` / `cal full` memakai pengukuran stabil terakhir, tersimpan di NVS); validasi jarak minimal antar-titik hanya **> 2 cm**, jadi toren kecil (mis. wadah 250 ml dengan tinggi belasan cm) tetap bisa dikalibrasi.
+
+### Kapasitas & volume: 250 ml sampai 4000 L+
+
+Persen level saja sering tidak cukup — firmware dan dashboard mendukung estimasi volume isi:
+
+- **Dashboard:** preset kapasitas `250 ml`, `500 ml`, `1 L` … sampai `4000 L`, plus input manual desimal (0,25 L dst.) hingga 100.000 L. Nilai di bawah 1 L ditampilkan dalam ml (mis. `250 ml`), selebihnya dalam liter. Kapasitas dikirim ke firmware (`tank <liter>`) dan tersimpan di NVS.
+- **Firmware `tank <liter>`:** set kapasitas 0–100000 L (0 = estimasi volume mati). Payload mengirim `volumeLiter` = persen × kapasitas dengan presisi `%.3f` dan `tankCapacityLiters` (juga `%.3f`) agar wadah kecil tetap terbaca akurat.
+- **Firmware `tank auto <diameterCm>`:** untuk toren silinder vertikal, kapasitas dihitung dari diameter (30–300 cm) × tinggi terkalibrasi kosong→penuh.
+- **Firmware `volcal` (kalibrasi tuang):** `volcal start <liter-ember>` (ember 1–200 L) → tuang per ember, `volcal add` tiap tuangan → `volcal done [full]` membangun tabel jarak→liter (maks. 16 titik, interpolasi piecewise-linear, tersimpan di NVS). Bila tabel ada, `volumeLiter` diambil dari tabel, bukan dari persen × kapasitas.
 
 Payload MQTT (`toren/level`, retained):
 
 ```json
-{"device":"esp32-toren-01","firmwareVersion":"0.1.0","valid":true,"stale":false,
- "quality":"good","qualityScore":88,"levelPercent":42.5,"distanceCm":63.2,
- "candidateDistanceCm":63.0,"waterHeightCm":56.8,"spreadCm":0.42,
- "validSamples":15,"totalSamples":15,"inlierSamples":14,"rejectedSamples":1,
- "tempC":28.0,"tempSource":"assumed","sensorEmptyCm":120,"sensorFullCm":20,
- "diagBursts":128,"diagInvalidBursts":2,"diagRejectedSamples":31,
- "diagStepRejections":1,"diagSuspectedShifts":0,"consecutiveInvalid":0,
+{"device":"esp32-toren-01","firmwareVersion":"0.1.0","env":"prod","valid":true,"stale":false,
+ "quality":"good","qualityScore":88,"levelPercent":42.5,"levelState":"siaga","sensorHealth":"good",
+ "distanceCm":63.2,"waterHeightCm":56.8,"spreadCm":0.42,"volumeLiter":425.000,"tankCapacityLiters":1000.000,
+ "validSamples":15,"totalSamples":15,"tempC":28.0,"sensorEmptyCm":120,"sensorFullCm":20,
+ "vinMv":5012,"vbatMv":3871,"chipTempC":47.5,"epochSec":1730000000,"ntpSynced":true,
+ "bootCount":128,"resetReason":"poweron","brownoutCount":2,"wdtCount":1,"panicCount":0,
  "rssi":-54,"heapFree":198000,"uptimeMs":640000}
 ```
 
+`volumeLiter` bernilai `null` bila kapasitas belum diatur dan belum ada tabel `volcal`. Counter diagnostik lengkap tetap tersedia lewat `/api/status`.
+
 ### Logging di mana-mana
 
-Format satu baris: `[uptimeMs][LEVEL][TAG ] pesan`, level default `DEBUG`.
+Format satu baris: `[uptimeMs][LEVEL][TAG ] pesan`, level default `INFO` di prod dan `DEBUG` di dev.
 
 | Jalur | Cara akses |
 |---|---|
@@ -94,14 +110,32 @@ Format satu baris: `[uptimeMs][LEVEL][TAG ] pesan`, level default `DEBUG`.
 | MQTT | topik `toren/log` — event penting + flush trace boot setelah connect |
 | Dashboard | panel **Log Serial** (filter level, jeda, bersih) subscribe `toren/log` |
 
-Serial monitor juga command shell: `help`, `status`, `sensor`, `ota`, `ping <teks>`, `loglevel ERROR|WARN|INFO|DEBUG`, `restart`.
+Serial monitor juga command shell:
+
+| Perintah | Fungsi |
+|---|---|
+| `help` | daftar perintah |
+| `status` | ringkasan WiFi/MQTT/sensor/level |
+| `sensor` | diagnostik burst terakhir |
+| `wifi status` / `mqtt status` | status koneksi WiFi / MQTT (kredensial MQTT tidak ditampilkan) |
+| `power` | tegangan input/baterai (bila divider terpasang) + suhu chip |
+| `time` | paksa sinkronisasi NTP sekarang |
+| `tank <liter>` / `tank auto <diameterCm>` | atur kapasitas (0–100000 L / diameter 30–300 cm) |
+| `cal empty` / `cal full` | simpan pengukuran stabil sebagai titik kosong/penuh |
+| `volcal start <liter-ember>` / `volcal add` / `volcal done [full]` / `volcal show` / `volcal reset` | kalibrasi tuang jarak→liter |
+| `ota` | periksa & unduh firmware terbaru dari GitHub Releases |
+| `ping <teks>` | balas `PONG` ke log MQTT (tes jalur perintah) |
+| `loglevel ERROR\|WARN\|INFO\|DEBUG` | ubah level log runtime |
+| `restart` | restart ESP32 |
+
+Perintah yang sama juga diterima lewat MQTT `toren/cmd` (payload teks polos, mis. `ota`, `ping`, `tank 1000` — dan bentuk lama `{"action":"ota"}` tetap dikenali).
 
 ### GitHub OTA
 
 1. Atur `SECRET_GITHUB_OWNER/REPO` (atau lewat hotspot setup). Repo harus **publik** agar ESP32 bisa mengunduh tanpa token.
 2. Rilis = push tag: `git tag v0.2.0 && git push origin v0.2.0`. CI menimpa `FIRMWARE_VERSION` dari tag, build firmware, lalu membuat GitHub Release berisi `firmware.bin` (+ `.sha256`).
 3. ESP32 memeriksa `releases/latest` 20 detik setelah boot, lalu tiap 6 jam — atau kapan saja lewat MQTT `toren/cmd` berisi `{"action":"ota"}` / perintah serial `ota`. Tag lebih baru → unduh HTTPS → tulis partisi OTA → restart.
-4. Partisi `min_spiffs.csv` menyediakan dua slot app ~1,875 MB; firmware saat ini ~1,42 MB (72% slot, termasuk CA bundle).
+4. Partisi `min_spiffs.csv` menyediakan dua slot app ~1,875 MB; firmware saat ini ~1,4 MB (≈73% slot, termasuk CA bundle).
 
 Koneksi TLS (EMQX & GitHub) **terverifikasi** terhadap Mozilla CA bundle bawaan ESP32 (`useBuiltinCACertBundle()`) — mencakup rantai DigiCert (EMQX), Sectigo (GitHub API), dan Let's Encrypt (host unduhan release). Tidak ada lagi `setInsecure()` di firmware.
 
@@ -129,7 +163,7 @@ Kredensial yang tertanam di bundle live saat ini adalah user perangkat. Untuk pr
 | allow | subscribe | `toren/status` |
 | allow | publish | `toren/cmd` |
 
-Setelah user dashboard dibuat, set repo variables `VITE_MQTT_USERNAME` + `VITE_MQTT_PASSWORD` ke user baru itu, lalu redeploy (push commit kecil atau jalankan ulang workflow). Firmware tetap memakai user perangkat dari `secrets.h`. Catatan: kredensial dashboard tetap terlihat di bundle JS publik — ACL di atas itulah proteksi sebenarnya (tidak bisa publish level palsu atau mengakses topik lain).
+Setelah user dashboard dibuat, set repo variables `VITE_MQTT_USERNAME` + `VITE_MQTT_PASSWORD` ke user baru itu, lalu redeploy (push commit kecil atau jalankan ulang workflow). Catatan penting: CI memakai repo variables yang **sama** untuk menggenerate `secrets.h` firmware (host MQTT diturunkan dari `VITE_MQTT_WS_URL`), jadi firmware rilis akan memakai user dashboard itu juga — terenkripsi sebagai default build-time yang terkunci dan tidak bisa diubah dari perangkat. Bila firmware harus tetap memakai user perangkat terpisah, buat variable tambahan khusus firmware dan sesuaikan langkah *Generate src/secrets.h* di `.github/workflows/ci-cd.yml`. Kredensial dashboard tetap terlihat di bundle JS publik — ACL di atas itulah proteksi sebenarnya (tidak bisa publish level palsu atau mengakses topik lain).
 
 ### USB bridge lokal (dev)
 
@@ -166,7 +200,7 @@ Catatan unduhan: artifact di halaman Actions selalu berupa ZIP (batasan GitHub).
 
 Workflow `.github/workflows/ci-cd.yml` berjalan tiap push/PR/tag:
 
-- **firmware**: build PlatformIO (+ stamp versi dari tag), unggah `firmware.bin` sebagai artifact.
+- **firmware**: generate `src/secrets.h` dari repo variables `VITE_MQTT_*`/`VITE_GITHUB_*` (MQTT firmware terkunci ke nilai ini), build PlatformIO (+ stamp versi dari tag), unggah `firmware.bin` sebagai artifact.
 - **release** (tag `v*` saja): buat GitHub Release untuk OTA.
 - **web**: build Vite dengan config MQTT dari *repository variables* (`Settings → Secrets and variables → Actions → Variables`).
 - **deploy** (push `main` saja): publish ke GitHub Pages. Aktifkan `Settings → Pages → Source: GitHub Actions`.

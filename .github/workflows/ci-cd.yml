@@ -9,8 +9,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages-${{ github.ref }}
@@ -22,6 +20,46 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # MQTT server TERKUNCI ke default build-time: firmware tidak lagi membaca
+      # host/port/user/password MQTT dari NVS/portal, jadi kredensial EMQX harus
+      # tertanam di secrets.h saat build. Nilai diambil dari repo variables yang
+      # sama dengan web (VITE_MQTT_*); WiFi tetap provisioning runtime via portal.
+      # Jangan pernah echo nilai-nilai ini ke log.
+      - name: Generate src/secrets.h from repo variables
+        env:
+          VITE_MQTT_WS_URL: ${{ vars.VITE_MQTT_WS_URL }}
+          VITE_MQTT_USERNAME: ${{ vars.VITE_MQTT_USERNAME }}
+          VITE_MQTT_PASSWORD: ${{ vars.VITE_MQTT_PASSWORD }}
+          VITE_GITHUB_OWNER: ${{ vars.VITE_GITHUB_OWNER }}
+          VITE_GITHUB_REPO: ${{ vars.VITE_GITHUB_REPO }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          from urllib.parse import urlparse
+
+          def esc(s):
+              return s.replace("\\", "\\\\").replace('"', '\\"')
+
+          host = urlparse(os.environ.get("VITE_MQTT_WS_URL", "")).hostname or "ISI_HOST_EMQX_CLOUD"
+          lines = [
+              "#pragma once",
+              "// Digenerate CI dari repo variables — jangan edit manual, jangan commit.",
+              '#define SECRET_WIFI_SSID "ISI_SSID_WIFI"',
+              '#define SECRET_WIFI_PASSWORD "ISI_PASSWORD_WIFI"',
+              f'#define SECRET_MQTT_HOST "{esc(host)}"',
+              "#define SECRET_MQTT_PORT 8883",
+              f'#define SECRET_MQTT_USER "{esc(os.environ.get("VITE_MQTT_USERNAME", ""))}"',
+              f'#define SECRET_MQTT_PASSWORD "{esc(os.environ.get("VITE_MQTT_PASSWORD", ""))}"',
+              f'#define SECRET_GITHUB_OWNER "{esc(os.environ.get("VITE_GITHUB_OWNER", "") or "ISI_GITHUB_OWNER")}"',
+              f'#define SECRET_GITHUB_REPO "{esc(os.environ.get("VITE_GITHUB_REPO", "") or "ISI_GITHUB_REPO")}"',
+              "",
+          ]
+          with open("src/secrets.h", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines))
+          print("src/secrets.h digenerate dari repo variables (nilai tidak dicetak).")
+          PYEOF
+          grep -c '#define SECRET_' src/secrets.h
 
       - name: Stamp firmware version from tag
         if: startsWith(github.ref, 'refs/tags/v')
@@ -133,11 +171,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cp web/android/app/build/outputs/apk/debug/app-debug.apk toren-level.apk
-          if gh release view latest-apk >/dev/null 2>&1; then
+          if gh release view latest-apk -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Menimpa asset toren-level.apk di release latest-apk..."
-            gh release upload latest-apk toren-level.apk --clobber
+            gh release upload latest-apk toren-level.apk --clobber -R "${GITHUB_REPOSITORY}"
           else
-            gh release create latest-apk toren-level.apk \
+            gh release create latest-apk -R "${GITHUB_REPOSITORY}" toren-level.apk \
               --title "Latest APK" \
               --notes "Rolling Android debug APK dari branch main (direct download, tanpa ZIP). Untuk versi bertag, lihat GitHub Releases v*." \
               --prerelease
@@ -233,6 +271,9 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: web
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

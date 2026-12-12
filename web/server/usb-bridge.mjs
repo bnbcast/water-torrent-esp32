@@ -52,7 +52,7 @@ async function findPortPath() {
   const list = await SerialPort.list();
   const ch340 = list.find((p) => (p.vendorId || '').toLowerCase() === '1a86');
   if (ch340) return ch340.path;
-  return list[0]?.path || null;
+  return null;  // hanya CH340 atau path eksplisit — jangan asal buka port pertama
 }
 
 async function resetPulse(p) {
@@ -62,8 +62,10 @@ async function resetPulse(p) {
     await new Promise((r) => setTimeout(r, 150));
     await p.set({ dtr: true, rts: false });
     console.log('[bridge] pulsa reset terkirim');
+    return true;
   } catch {
     // Abaikan: tidak semua adapter mendukung perubahan sinyal.
+    return false;
   }
 }
 
@@ -97,6 +99,7 @@ async function openPort() {
       if (port !== deadPort) return;
       console.log(`[bridge] port mati (${why}), retry terjadwal`);
       port = null;
+      buffer = '';
       try {
         deadPort.destroy();
       } catch {
@@ -111,12 +114,17 @@ async function openPort() {
     console.log(`[bridge] terbuka ${path} @${BAUD_RATE}`);
     sendStatus();
     if (!hasPulsed) {
-      hasPulsed = true;
-      await resetPulse(port);
+      hasPulsed = await resetPulse(port);
     }
   } catch (err) {
     console.log(`[bridge] gagal membuka ${path}: ${err.message}`);
+    try {
+      port?.destroy();
+    } catch {
+      // abaikan
+    }
     port = null;
+    sendStatus();
     scheduleRetry();
   } finally {
     opening = false;
@@ -153,8 +161,18 @@ wss.on('connection', (ws) => {
     cmd = cmd.replace(/[\r\n]+/g, ' ').trim();
     if (!cmd) return;
     if (port?.isOpen) {
-      port.write(`${cmd}\n`);
-      console.log(`[bridge] >> ${cmd}`);
+      port.write(`${cmd}\n`, (err) => {
+        if (err) {
+          ws.send(
+            JSON.stringify({
+              type: 'log',
+              line: `[000000][WARN ][USB  ] Gagal menulis ke serial: ${err.message}`,
+            }),
+          );
+        } else {
+          console.log(`[bridge] >> ${cmd}`);
+        }
+      });
     } else {
       ws.send(
         JSON.stringify({

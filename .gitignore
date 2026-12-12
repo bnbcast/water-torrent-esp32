@@ -5,6 +5,9 @@
 *.keystore
 keystore.properties
 web/android/local.properties
+node_modules/
+local.properties
+*.jks
 # VS Code configs generated PlatformIO (absolute local paths)
 .vscode/c_cpp_properties.json
 .vscode/launch.json

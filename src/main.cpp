@@ -87,11 +87,12 @@
 #define FIRMWARE_VERSION "0.1.0"
 
 // ===================== KONFIGURASI DEFAULT (boleh dikosongkan) =====================
-// Nilai di bawah hanya DEFAULT awal. Konfigurasi nyata disimpan di NVS lewat
-// halaman hotspot setup, jadi setelah provisioning pertama kamu tidak perlu
-// reflash untuk ganti WiFi/MQTT. Kosongkan/isi "ISI_..." = belum ada default.
-// Default awal dari secrets.h (lokal, di-gitignore). Setelah provisioning
-// pertama, nilai NVS yang tersimpan di hotspot setup yang dipakai.
+// WiFi & GitHub OTA: default awal dari secrets.h, bisa diganti runtime lewat
+// hotspot setup (tersimpan di NVS) tanpa reflash.
+// MQTT: TERKUNCI ke default build-time dari secrets.h. Host/port/user/password/
+// topik TIDAK dimuat dari NVS dan tidak bisa diubah dari hotspot setup/setting
+// runtime mana pun — ganti hanya via secrets.h saat build (di CI digenerate
+// dari repo variables VITE_MQTT_*). Kosongkan/isi "ISI_..." = belum ada default.
 // Port 8883 = MQTT over TLS (otomatis). Port lain (mis. 1883) = plaintext.
 static const char *DEFAULT_WIFI_SSID = SECRET_WIFI_SSID;
 static const char *DEFAULT_WIFI_PASSWORD = SECRET_WIFI_PASSWORD;
@@ -462,11 +463,9 @@ static void loadConfig() {
   if (prefs.begin(PREFS_NAMESPACE, true)) {
     cfg.wifiSsid = prefs.getString("ssid", cfg.wifiSsid);
     cfg.wifiPassword = prefs.getString("wifi_pass", cfg.wifiPassword);
-    cfg.mqttHost = prefs.getString("mqtt_host", cfg.mqttHost);
-    cfg.mqttPort = prefs.getInt("mqtt_port", cfg.mqttPort);
-    cfg.mqttUser = prefs.getString("mqtt_user", cfg.mqttUser);
-    cfg.mqttPassword = prefs.getString("mqtt_pass", cfg.mqttPassword);
-    cfg.mqttTopic = prefs.getString("mqtt_topic", cfg.mqttTopic);
+    // MQTT TERKUNCI ke default build-time (secrets.h): TIDAK dimuat dari NVS dan
+    // tidak bisa diubah dari portal/setting runtime mana pun. Ganti hanya via
+    // secrets.h saat build (CI menyuntikkannya dari repo variables).
     cfg.githubOwner = prefs.getString("gh_owner", cfg.githubOwner);
     cfg.githubRepo = prefs.getString("gh_repo", cfg.githubRepo);
     cfg.tankCapacityLiters = prefs.getFloat("tank_liters", cfg.tankCapacityLiters);
@@ -533,11 +532,7 @@ static void saveConfig() {
   if (prefs.begin(PREFS_NAMESPACE, false)) {
     prefs.putString("ssid", cfg.wifiSsid);
     prefs.putString("wifi_pass", cfg.wifiPassword);
-    prefs.putString("mqtt_host", cfg.mqttHost);
-    prefs.putInt("mqtt_port", cfg.mqttPort);
-    prefs.putString("mqtt_user", cfg.mqttUser);
-    prefs.putString("mqtt_pass", cfg.mqttPassword);
-    prefs.putString("mqtt_topic", cfg.mqttTopic);
+    // MQTT tidak disimpan ke NVS: selalu dari default build-time (secrets.h).
     prefs.putString("gh_owner", cfg.githubOwner);
     prefs.putString("gh_repo", cfg.githubRepo);
     prefs.putFloat("tank_liters", cfg.tankCapacityLiters);
@@ -634,23 +629,11 @@ static String portalPage() {
                 "<label for='wifi_pass'>Password WiFi</label>"
                 "<input id='wifi_pass' name='wifi_pass' type='password' autocomplete='off' "
                 "placeholder='Kosongkan bila tidak berubah / WiFi terbuka'>"
-                "<h2 style='font-size:18px;margin:28px 0 0'>MQTT (EMQX Cloud)</h2>"
-                "<label for='mqtt_host'>Host broker</label>"
-                "<input id='mqtt_host' name='mqtt_host' autocomplete='off' value='" +
-                htmlEscape(isPlaceholder(cfg.mqttHost) ? String("") : cfg.mqttHost) +
-                "' placeholder='xxxxx.emqxcloud.com'>"
-                "<label for='mqtt_port'>Port</label>"
-                "<input id='mqtt_port' name='mqtt_port' type='number' min='1' max='65535' value='" +
-                String(cfg.mqttPort) + "'>"
-                "<label for='mqtt_user'>Username MQTT</label>"
-                "<input id='mqtt_user' name='mqtt_user' autocomplete='off' value='" +
-                htmlEscape(isPlaceholder(cfg.mqttUser) ? String("") : cfg.mqttUser) + "'>"
-                "<label for='mqtt_pass'>Password MQTT</label>"
-                "<input id='mqtt_pass' name='mqtt_pass' type='password' autocomplete='off' "
-                "placeholder='Kosongkan bila tidak berubah'>"
-                "<label for='mqtt_topic'>Topik</label>"
-                "<input id='mqtt_topic' name='mqtt_topic' autocomplete='off' value='" +
-                htmlEscape(cfg.mqttTopic) + "'>"
+                "<h2 style='font-size:18px;margin:28px 0 0'>MQTT (terkunci dari firmware)</h2>"
+                "<p>Server <b>" +
+                htmlEscape(cfg.mqttHost) + ":" + String(cfg.mqttPort) +
+                "</b> · topik <b>" + htmlEscape(cfg.mqttTopic) + "</b><br>"
+                "<small>Kredensial MQTT tertanam dari secrets.h saat build (CI) dan tidak bisa diubah dari halaman ini.</small></p>"
                 "<h2 style='font-size:18px;margin:28px 0 0'>GitHub OTA</h2>"
                 "<label for='gh_owner'>Owner GitHub</label>"
                 "<input id='gh_owner' name='gh_owner' autocomplete='off' value='" +
@@ -661,11 +644,11 @@ static String portalPage() {
                 htmlEscape(isPlaceholder(cfg.githubRepo) ? String("") : cfg.githubRepo) +
                 "' placeholder='nama-repo'>"
                 "<small>Release terbaru dari repo publik ini (asset firmware.bin) dipakai untuk update otomatis. "
-                "Port 8883 dipakai sebagai TLS. Kosongkan field password bila tidak berubah.</small>"
+                "Port 8883 dipakai sebagai TLS. Password WiFi kosong = tidak berubah.</small>"
                 "<button type='submit'>Simpan &amp; Hubungkan</button>"
                 "</form>"
                 "<form method='post' action='/erase' "
-                "onsubmit=\"return confirm('Hapus WiFi &amp; MQTT tersimpan lalu kembali ke hotspot setup?')\">"
+                "onsubmit=\"return confirm('Hapus WiFi &amp; GitHub tersimpan lalu kembali ke hotspot setup?')\">"
                 "<button type='submit' class='danger'>Hapus tersimpan &amp; restart ke setup</button>"
                 "</form>"
                 "</main></body></html>";
@@ -674,7 +657,6 @@ static String portalPage() {
 
 static void handleSave() {
   String previousSsid = cfg.wifiSsid;
-  String previousHost = cfg.mqttHost;
 
   String ssid = server.arg("ssid");
   ssid.trim();
@@ -691,24 +673,8 @@ static void handleSave() {
     cfg.wifiPassword = "";  // ganti jaringan + password kosong = WiFi terbuka
   }
 
-  String host = server.arg("mqtt_host");
-  host.trim();
-  if (host.length() > 0) cfg.mqttHost = host;
-  (void)previousHost;
-
-  int port = server.arg("mqtt_port").toInt();
-  if (port > 0 && port <= 65535) cfg.mqttPort = port;
-
-  String user = server.arg("mqtt_user");
-  user.trim();
-  if (user.length() > 0) cfg.mqttUser = user;
-
-  String mqttPass = server.arg("mqtt_pass");
-  if (mqttPass.length() > 0) cfg.mqttPassword = mqttPass;
-
-  String topic = server.arg("mqtt_topic");
-  topic.trim();
-  if (topic.length() > 0) cfg.mqttTopic = topic;
+  // MQTT sengaja tidak dibaca dari form: terkunci ke default build-time (secrets.h)
+  // dan tidak dapat diubah dari setting runtime mana pun.
 
   String ghOwner = server.arg("gh_owner");
   ghOwner.trim();
@@ -1936,7 +1902,7 @@ static void handleSerialCommand(char *line) {
         calPoints[0].distanceCm = stableDistanceCm;
         if (calPointCount < 2 || calPoints[0].distanceCm <= calPoints[1].distanceCm + 2.0f) {
           calPoints[0].distanceCm = prev;
-          LOGW("CAL", "Ditolak: jarak kosong harus > titik penuh + 10 cm.");
+          LOGW("CAL", "Ditolak: jarak kosong harus > titik penuh + 2 cm.");
         } else {
           saveConfig();
           LOGI("CAL", "Titik KOSONG disimpan dari pengukuran: %.1f cm", stableDistanceCm);
@@ -1948,7 +1914,7 @@ static void handleSerialCommand(char *line) {
         if (calPointCount < 2 || stableDistanceCm < 2.0f ||
             calPoints[0].distanceCm <= calPoints[last].distanceCm + 2.0f) {
           calPoints[last].distanceCm = prev;
-          LOGW("CAL", "Ditolak: jarak penuh harus >= 2 cm dan < titik kosong - 10 cm.");
+          LOGW("CAL", "Ditolak: jarak penuh harus >= 2 cm dan < titik kosong - 2 cm.");
         } else {
           saveConfig();
           LOGI("CAL", "Titik PENUH disimpan dari pengukuran: %.1f cm", stableDistanceCm);
