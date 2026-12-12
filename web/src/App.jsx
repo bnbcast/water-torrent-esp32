@@ -423,6 +423,7 @@ export default function App() {
   const logPausedRef = useRef(false);
   const logViewportRef = useRef(null);
   const [usbConnected, setUsbConnected] = useState(false);
+  const [bridgeLink, setBridgeLink] = useState(false);
   const usbPortRef = useRef(null);
   const usbReaderRef = useRef(null);
   const usbWriterRef = useRef(null);
@@ -498,6 +499,7 @@ export default function App() {
     }
     bridgeWsRef.current = ws;
     ws.onopen = () => {
+      setBridgeLink(true);
       const up = String(Date.now() % 1000000).padStart(6, '0');
       pushLogText(`[${up}][INFO ][USB  ] Terhubung ke bridge USB lokal ${USB_BRIDGE_URL}`);
     };
@@ -518,6 +520,7 @@ export default function App() {
       }
     };
     ws.onclose = () => {
+      setBridgeLink(false);
       if (bridgeWsRef.current === ws) bridgeWsRef.current = null;
       if (!usbPortRef.current) {
         usbConnectedRef.current = false;
@@ -749,6 +752,7 @@ export default function App() {
     if (bridgeWsRef.current) {
       const ws = bridgeWsRef.current;
       bridgeWsRef.current = null;
+      setBridgeLink(false);
       usbConnectedRef.current = false;
       setUsbConnected(false);
       try {
@@ -1354,14 +1358,23 @@ export default function App() {
               <span className="secondary-text log-topic">{MQTT_LOG_TOPIC}</span>
             </div>
             <div className="log-controls">
-              {USB_SUPPORTED && (
+              {(USB_SUPPORTED || IS_DEV_SERVER) && (
                 <button
                   type="button"
+                  disabled={bridgeLink && !usbConnected}
                   className={`pill-btn${usbConnected ? ' usb-on' : ''}`}
                   onClick={usbConnected ? disconnectUsb : connectUsb}
-                  title="Hubungkan dashboard localhost langsung ke log USB ESP32 (Web Serial, Chrome/Edge)"
+                  title={
+                    bridgeLink && !usbConnected
+                      ? 'Bridge USB lokal terhubung — menunggu ESP32 tercolok (auto-retry)'
+                      : 'Hubungkan dashboard ke log USB ESP32 (bridge lokal / Web Serial Chrome/Edge)'
+                  }
                 >
-                  {usbConnected ? 'USB Terhubung' : 'Hubungkan USB'}
+                  {usbConnected
+                    ? 'USB Terhubung'
+                    : bridgeLink
+                      ? 'USB Bridge (menunggu ESP)'
+                      : 'Hubungkan USB'}
                 </button>
               )}
               <label className="log-search">
