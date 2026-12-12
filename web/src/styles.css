@@ -246,13 +246,13 @@ body::before {
 }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--tertiary-label); flex: none; }
 .status-pill.connected .status-dot { background: var(--system-green); }
-.status-pill.simulated .status-dot { background: var(--system-orange); }
+/* (kelas .simulated dihapus bersama mode simulasi) */
 .status-pill.disconnected .status-dot,
 .status-pill.error .status-dot { background: var(--system-red); }
 .status-pill.connecting .status-dot { background: var(--system-orange); }
 .status-pill.device-online .status-dot { background: var(--system-green); }
 .status-pill.device-offline .status-dot { background: var(--system-red); }
-.status-pill.device-simulated .status-dot { background: var(--system-orange); }
+/* (kelas .device-simulated dihapus bersama mode simulasi) */
 
 .nav-clock { color: var(--secondary-label); font-variant-numeric: tabular-nums; }
 .env-badge {
@@ -1143,27 +1143,15 @@ body::before {
    not stretch it into a huge square. In fit-to-viewport mode (.main rows at
    849-863) an extra auto row is inserted so chart/log rows shrink instead
    of being pushed out of the 100dvh shell. */
-@media (min-width: 640px) {
-  .tank3d-card {
-    grid-column: 1 / -1;
-    min-height: 0;
-    overflow: hidden;
-    scroll-margin-top: 76px;
-  }
-  .tank3d-card .tank3d-canvas-wrap {
-    aspect-ratio: auto;
-    height: min(32vh, 300px);
-  }
-}
+/* Panel 3D dashboard dihapus (3D hanya di halaman khusus #/3d) — grid
+   dashboard kembali ke 4 baris bawaan (849-863) tanpa baris tambahan. */
 
-@media (min-width: 640px) and (min-height: 620px) {
-  .main {
-    grid-template-rows: auto auto minmax(0, 0.75fr) minmax(0, 1fr) auto;
-  }
-  .tank3d-card .tank3d-canvas-wrap {
-    height: min(26vh, 240px);
-  }
-}
+/* Titik status offline eksplisit (tanpa USB/MQTT): merah, bukan abu-abu. */
+.status-pill.offline .status-dot { background: var(--system-red); }
+
+/* Mobile navbar compaction ada di EOF (setelah tier ≤1520 di bawah) agar
+   tidak kalah cascade dari tier tersebut. */
+.app-shell { overflow-x: clip; }
 
 /* === Navbar overlap + log viewport bound (append-only overrides) ===
    Navbar ~1100-1400px: .brand-text had no min-width:0 (flex item) and the
@@ -1251,4 +1239,24 @@ body::before {
   .nav-clock { display: none; }
   .env-badge { display: none; }
   .apk-btn-label { display: none; }
+}
+
+/* === Mobile navbar ≤640px (Android): semua 6 ikon nav muat tanpa swipe.
+   Bell + fullscreen disembunyikan di layar kecil; pill status tetap
+   menampilkan teks pendek (termasuk "Offline"), hanya label panjang
+   (Menghubungkan…/USB Terhubung) yang dikecilkan menjadi titik saja. === */
+@media (max-width: 640px) {
+  .navbar { gap: 8px; padding: 8px 10px; }
+  .brand-icon { width: 28px; height: 28px; border-radius: 8px; }
+  .nav-links { gap: 2px; }
+  .nav-link { gap: 0; padding: 6px 5px; }
+  .nav-link span { display: none; }
+  .nav-right { gap: 6px; }
+  .navbar .icon-btn { width: 28px; height: 28px; }
+  .navbar .icon-btn[aria-label="Toggle notifikasi"],
+  .navbar .icon-btn[aria-label="Layar penuh"] { display: none; }
+  .apk-btn { gap: 0; padding: 6px 8px; }
+  .navbar .status-pill { gap: 6px; padding: 5px 8px; font-size: 11px; }
+  .navbar .status-pill.pill-long { font-size: 0; gap: 0; padding: 5px 7px; }
+  .pill-btn.small { min-height: 36px; }
 }

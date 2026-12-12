@@ -28,17 +28,20 @@
 export const VIEW_DASHBOARD = 'dashboard';
 export const VIEW_TANK3D = 'tank3d';
 export const VIEW_ULTRASONIC = 'ultrasonic';
+export const VIEW_LOG = 'log';
 
 export function parseHashView(hash) {
   if (typeof hash !== 'string') return VIEW_DASHBOARD;
   const token = hash.trim().toLowerCase().replace(/^#\/?/, '').replace(/\/$/, '');
   if (token === '3d') return VIEW_TANK3D;
+  if (token === 'log') return VIEW_LOG;
   if (token === 'ultrasonic' || token === 'us') return VIEW_ULTRASONIC;
   return VIEW_DASHBOARD;
 }
 
 export function hashForView(view) {
   if (view === VIEW_TANK3D) return '#/3d';
+  if (view === VIEW_LOG) return '#/log';
   if (view === VIEW_ULTRASONIC) return '#/ultrasonic';
   return '#ringkasan';
 }

@@ -27,11 +27,11 @@ web/                         dashboard Vite + React
 
 | Aspek | Dev | Prod |
 |---|---|---|
-| Web | `npm run dev` di localhost — mode simulasi lokal bila `VITE_MQTT_WS_URL` di `.env.local` kosong; bila diisi, MQTT aktif juga di dev (badge tetap `DEV`). Alternatif data asli: USB bridge (lihat bawah) | GitHub Pages / APK — MQTT aktif ke EMQX Cloud |
+| Web | `npm run dev` di localhost — bila `VITE_MQTT_WS_URL` di `.env.local` kosong dan tidak ada USB tersambung, dashboard tampil **Offline** (tidak ada level/log contoh); bila diisi, MQTT aktif juga di dev (badge tetap `DEV`). Alternatif data asli: USB bridge (lihat bawah) | GitHub Pages / APK — MQTT aktif ke EMQX Cloud |
 | Topik MQTT | tidak dipakai (label `toren-dev/…` saja) | `toren/level`, `toren/log`, `toren/cmd`, `toren/status` |
 | Firmware | `pio run -e esp32dev` — tanpa MQTT, cukup Serial + web LAN (`/logs`, `/api/status`), log DEBUG | `pio run -e esp32prod` (default) — MQTT hemat (publish saat berubah/heartbeat 60 dtk), log INFO, OTA terjadwal |
 | Badge UI | `DEV` oranye di navbar | `PROD` hijau di navbar |
-| Navigasi halaman | sama: hash `#ringkasan` (dashboard), `#/3d` (Tangki 3D), `#/ultrasonic` (Uji Ultrasonik) — rute hash sisi klien, bekerja di localhost/Pages/APK tanpa rewrite server | sama |
+| Navigasi halaman | sama: hash `#ringkasan` (dashboard), `#/3d` (Tangki 3D), `#/log` (Log Serial khusus), `#/ultrasonic` (Uji Ultrasonik) - rute hash sisi klien, bekerja di localhost/Pages/APK tanpa rewrite server | sama |
 
 ## Kredensial: secrets.h + NVS (hotspot setup)
 
@@ -102,9 +102,9 @@ Payload MQTT (`toren/level`, retained):
 
 ### Simulasi 3D toren & jangkauan ultrasonik
 
-Panel **Simulasi 3D** memvisualisasikan posisi sensor, permukaan air, dan jangkauan pancaran ultrasonik di dalam toren — untuk memahami apakah pemasangan HC-SR04 sudah aman atau terlalu dekat ke dinding/permukaan air:
+Halaman **Tangki 3D** (`#/3d`) memvisualisasikan posisi sensor, permukaan air, dan jangkauan pancaran ultrasonik di dalam toren — untuk memahami apakah pemasangan HC-SR04 sudah aman atau terlalu dekat ke dinding/permukaan air:
 
-| Elemen panel | Arti |
+| Elemen halaman | Arti |
 |---|---|
 | Toren transparan | Bentuk wadah; permukaan air di dalamnya mengikuti level terkini |
 | HC-SR04 di tutup atas | Sensor menghadap ke bawah, titik awal pengukuran jarak |
@@ -137,7 +137,7 @@ Waktu echo bolak-balik: `t = 2d/c` dengan `c = 331,3 + 0,606·T` m/s (≈58 µs 
 
 **Penanda kalibrasi** `kosong` dan `penuh` menandai posisi permukaan air pada titik kalibrasi firmware (`sensorEmptyCm`/`sensorFullCm`, default `{120 cm, 0%}` → `{20 cm, 100%}` — lihat **Kalibrasi** di atas). Air di bawah penanda kosong atau di atas penanda penuh berarti level berada di luar rentang terkalibrasi.
 
-**Kontrol panel:**
+**Kontrol halaman:**
 
 | Kontrol | Fungsi |
 |---|---|
@@ -145,14 +145,14 @@ Waktu echo bolak-balik: `t = 2d/c` dengan `c = 331,3 + 0,606·T` m/s (≈58 µs 
 | Scroll / pinch | Zoom — memperbesar/memperkecil tampilan |
 | Tombol **Putar otomatis** | Putaran kamera otomatis; matikan untuk memeriksa detail pada sudut tertentu |
 
-Panel 3D di-muat *lazy* (chunk Three.js terpisah) dan hanya bila browser mendukung WebGL2; bila tidak, gauge 2D tetap tampil dan dashboard tidak terganggu.
+Halaman Tangki 3D di-muat *lazy* (chunk Three.js terpisah) dan hanya bila browser mendukung WebGL2; bila tidak tersedia, halaman menampilkan pesan WebGL2 tidak didukung — gauge 2D di Ringkasan tetap tampil seperti biasa dan dashboard tidak terganggu.
 
 **Sumber data:**
 
 | Mode | Sumber bacaan |
 |---|---|
 | Live | Payload MQTT `toren/level` (produksi / dev dengan `VITE_MQTT_WS_URL` terisi) atau langsung dari ESP32 lewat USB bridge / Web Serial (dev) — jarak, level, dan volume asli perangkat |
-| Simulasi | Tidak ada perangkat/MQTT terhubung — dashboard memakai level contoh lokal agar panel 3D tetap bisa dites; **bukan** bacaan asli toren |
+| Offline | Tidak ada USB/MQTT terhubung — status bar menampilkan **Offline**, gauge kosong; halaman 3D menampilkan data terakhir yang diterima atau menunggu data — tidak ada level contoh lokal |
 
 #### Halaman Uji Ultrasonik (`#/ultrasonic`)
 
@@ -160,7 +160,7 @@ Bangku uji skematis **sensor → papan target** untuk memeriksa zona buta, jejak
 
 | Kontrol | Fungsi |
 |---|---|
-| Mode **Live** | Posisi papan mengikuti `distanceCm` asli perangkat (atau simulasi lokal bila itu yang sedang tampil) |
+| Mode **Live** | Posisi papan mengikuti `distanceCm` asli perangkat (MQTT); tanpa data valid papan menunggu (offline) |
 | Mode **Manual** + slider | Jarak target uji 10–400 cm diatur operator — murni visualisasi bangku, tidak mengirim perintah ke ESP32 dan tidak mengubah kalibrasi |
 | Tombol **Ping** | Animasi pulsa ultrasonik pergi ke papan lalu kembali sebagai echo |
 | **Sweep** | Lompat berurutan ke setpoint **10 → 50 → 100 → 200 → 300 → 400 cm**, lalu melingkar kembali ke 10 |
@@ -218,7 +218,7 @@ npm run dev                    # http://127.0.0.1:5173
 ```
 
 - URL browser EMQX memakai **WebSocket** (`wss://...:8084/mqtt` — salin dari konsol EMQX Cloud, jangan menebak port). Kredensial di bundle Vite bersifat publik: pakai user MQTT terbatas read/subscribe topik toren.
-- Tanpa `.env.local`, dashboard jalan **mode simulasi** (level + log contoh) supaya UI dan panel Log Serial bisa dites sebelum EMQX jadi.
+- Tanpa `.env.local` (`VITE_MQTT_WS_URL` kosong) dan tanpa USB tersambung, dashboard tampil **Offline** — tidak ada level/log contoh. Isi `.env.local` untuk data MQTT asli, atau sambungkan USB bridge untuk data langsung dari ESP32 (lihat bawah).
 - Topik log diturunkan otomatis: `toren/level` → `toren/log`.
 
 ### User dashboard terbatas (ACL) — langkah konsol EMQX

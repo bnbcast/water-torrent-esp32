@@ -1592,6 +1592,11 @@ static void publishLevel() {
            (unsigned long)diagPanicCount,
            (int)WiFi.RSSI(), (unsigned long)ESP.getFreeHeap(), (unsigned long)millis());
   updateCrashBlackbox("publish");
+#ifdef ENV_DEV
+  // Dev: pancarkan payload JSON via serial agar dashboard USB lokal bisa
+  // menampilkan level asli tanpa MQTT (prefix PAYLOAD, diparse web).
+  Serial.printf("PAYLOAD %s\n", payload);
+#endif
 
   if (!mqtt.connected()) {
     LOGD("SENS", "Pengukuran selesai tapi MQTT belum terhubung; payload tidak dikirim.");

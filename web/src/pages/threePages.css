@@ -122,8 +122,18 @@
 }
 @media (max-width: 640px) {
   .tp-stage .tank3d-canvas-wrap { aspect-ratio: auto; height: 320px; min-height: 240px; }
-  .tp-bench-wrap { height: 320px; }
-  .tp-title { font-size: 18px; }
+  .tp-bench-wrap { height: 256px; min-height: 232px; }
+  .tp-title { font-size: 18px; flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tp-header { flex-wrap: nowrap; gap: 8px; }
+  .tp-header .tp-controls { flex: none; flex-wrap: nowrap; }
+  .tp-header .env-badge { display: none; }
+  .tp-back { flex: none; min-width: 40px; min-height: 40px; padding: 6px 10px; justify-content: center; }
+  .tp-back-label { display: none; }
+  .tp-page .pill-btn.small { min-height: 40px; padding: 8px 11px; }
+  .tp-mode-seg button { min-height: 36px; padding: 10px 12px; }
+  .tp-slider-row { flex: 1 1 100%; min-height: 44px; }
+  .tp-slider-row input[type="range"] { flex: 1 1 auto; min-width: 0; height: 44px; }
+  .tp-slider-row span { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
 }
 
 /* ---------- Reduced motion ---------- */
@@ -173,4 +183,11 @@
 @media (max-width: 640px) {
   .tp-bench-overlay { top: 8px; left: 8px; padding: 8px 10px; border-radius: 12px; }
   .tp-distance-lg { font-size: 26px; }
+}
+
+/* Halaman log khusus (#/log): viewport mengisi tinggi halaman. */
+.tp-log-wrap { display: flex; flex-direction: column; min-height: 0; }
+.tp-log-wrap .log-viewport { flex: 1; min-height: 300px; }
+@media (max-width: 640px) {
+  .tp-log-wrap .log-viewport { min-height: 320px; }
 }

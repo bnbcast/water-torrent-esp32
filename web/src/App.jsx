@@ -1,11 +1,12 @@
 import { Component, Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import mqtt from 'mqtt';
 import { useHashView } from './hooks/useHashView.js';
-import { VIEW_DASHBOARD, VIEW_TANK3D, VIEW_ULTRASONIC, isPageView } from './lib/viewRouter.js';
+import { VIEW_DASHBOARD, VIEW_LOG, VIEW_TANK3D, VIEW_ULTRASONIC, isPageView } from './lib/viewRouter.js';
 import NoWebGLCard from './components/NoWebGLCard.jsx';
+import LogPanel from './components/LogPanel.jsx';
 
 // Dev (Vite dev server / localhost): data REAL bila VITE_MQTT_WS_URL diisi
-// (.env.local) + log/perintah USB lewat bridge lokal; simulasi hanya bila kosong.
+// (.env.local) + log/perintah USB lewat bridge lokal; tanpa keduanya OFFLINE.
 // Prod (GitHub Pages / APK): MQTT dari GitHub vars, tanpa bridge USB.
 const IS_DEV_SERVER = import.meta.env.DEV;
 const APP_ENV_LABEL = import.meta.env.MODE === 'production' ? 'PROD' : 'DEV';
@@ -39,8 +40,7 @@ const APK_DOWNLOAD_URL =
 const USB_SUPPORTED = typeof navigator !== 'undefined' && 'serial' in navigator;
 
 // Mirrors the calibration defaults in src/main.cpp (used only in simulation mode).
-const SIM_EMPTY_CM = 120;
-const SIM_FULL_CM = 20;
+// (Mode simulasi dihapus: hanya USB asli dan MQTT nyata; selain itu Offline.)
 
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 
@@ -431,9 +431,10 @@ const WEBGL2_OK = (() => {
   }
 })();
 
-const Tank3D = lazy(() => import('./components/Tank3D.jsx'));
+// Tank3D hanya dipakai halaman khusus #/3d (diimpor statis oleh Tank3DPage).
 const Tank3DPage = lazy(() => import('./pages/Tank3DPage.jsx'));
 const UltrasonicTestPage = lazy(() => import('./pages/UltrasonicTestPage.jsx'));
+const LogPage = lazy(() => import('./pages/LogPage.jsx'));
 
 // Boundary khusus panel 3D: kegagalan muat chunk three / throw saat init
 // tidak boleh menumbangkan dashboard (MQTT, gauge, log tetap jalan).
@@ -455,15 +456,11 @@ export default function App() {
   const [reading, setReading] = useState(null);
   const [receivedAt, setReceivedAt] = useState(null);
   const [history, setHistory] = useState([]);
-  const [connection, setConnection] = useState(MQTT_WS_URL ? 'connecting' : 'simulated');
+  const [connection, setConnection] = useState(MQTT_WS_URL ? 'connecting' : 'offline');
   const [range, setRange] = useState('live');
   const [logs, setLogs] = useState([]);
-  const [logFilter, setLogFilter] = useState('ALL');
-  const [logQuery, setLogQuery] = useState('');
-  const [logCopied, setLogCopied] = useState(false);
-  const [logPaused, setLogPaused] = useState(false);
   const logPausedRef = useRef(false);
-  const logViewportRef = useRef(null);
+  // (viewport/filter log kini internal LogPanel)
   const [usbConnected, setUsbConnected] = useState(false);
   const [bridgeLink, setBridgeLink] = useState(false);
   const usbPortRef = useRef(null);
@@ -473,7 +470,7 @@ export default function App() {
   const bridgeWsRef = useRef(null);
   const pendingCmdRef = useRef(null);  // perintah yang menunggu respons device (ack tracking)
   const [heroUnit, setHeroUnit] = useState('%');
-  const [tank3dAutoRotate, setTank3dAutoRotate] = useState(true);
+  // (Panel 3D inline dihapus dari dashboard; 3D hanya di halaman khusus.)
   const [localCapacity, setLocalCapacity] = useState(() => {
     const v = Number(localStorage.getItem('toren-capacity') || 0);
     return Number.isFinite(v) && v > 0 ? v : 0;
@@ -484,7 +481,7 @@ export default function App() {
   const [notifyEnabled, setNotifyEnabled] = useState(
     () => localStorage.getItem('toren-notify') === '1',
   );
-  const [deviceStatus, setDeviceStatus] = useState(MQTT_WS_URL ? 'unknown' : 'simulated');
+  const [deviceStatus, setDeviceStatus] = useState(MQTT_WS_URL ? 'unknown' : 'offline');
   const [clockNow, setClockNow] = useState(() => new Date());
   const [otaOpen, setOtaOpen] = useState(false);
   const [otaPassword, setOtaPassword] = useState('');
@@ -535,18 +532,9 @@ export default function App() {
     };
   }, []);
 
-  const simReadingRef = useRef(false);
   const bridgeManualCloseRef = useRef(false);
-  const clearSimReadingIfPresent = () => {
-    if (!simReadingRef.current) return;
-    simReadingRef.current = false;
-    setReading(null);
-    setHistory([]);
-  };
 
   const pushReading = (r) => {
-    simReadingRef.current =
-      typeof r?.firmwareVersion === 'string' && r.firmwareVersion.includes('-sim');
     const now = new Date();
     setReading(r);
     setReceivedAt(now);
@@ -556,6 +544,13 @@ export default function App() {
   };
 
   const pushLogText = (text) => {
+    if (text.startsWith('PAYLOAD ')) {
+      // Firmware dev (ENV_DEV) memancarkan payload JSON level via serial agar
+      // mode USB lokal menampilkan bacaan asli tanpa MQTT.
+      const parsed = parsePayload(text.slice('PAYLOAD '.length));
+      if (parsed) pushReading(parsed);
+      return;
+    }
     const entry = { ...parseLogLine(text), receivedAt: new Date() };
     // Ack tracking diproses SEBELUM cek pause: respons device tetap membatalkan
     // timer timeout meski panel sedang di-pause (barisnya sendiri tetap disembunyikan).
@@ -595,17 +590,16 @@ export default function App() {
     setLogs((prev) => [...prev.slice(-299), entry]);
   };
 
-  const toggleLogPaused = () => {
-    setLogPaused((prev) => {
-      logPausedRef.current = !prev;
-      return !prev;
-    });
+  const handleLogPausedChange = (paused) => {
+    logPausedRef.current = paused;
+  };
+  const openOtaSheet = () => {
+    setOtaError('');
+    setOtaPassword('');
+    setOtaOpen(true);
   };
 
-  useEffect(() => {
-    const el = logViewportRef.current;
-    if (el && !logPaused) el.scrollTop = el.scrollHeight;
-  }, [logs, logFilter, logPaused]);
+  // (auto-scroll log kini di LogPanel berdasarkan visibleLogs lokal)
 
   useEffect(() => {
     const id = setInterval(() => setClockNow(new Date()), 1000);
@@ -648,7 +642,6 @@ export default function App() {
           const on = Boolean(data.serialConnected);
           usbConnectedRef.current = on;
           setUsbConnected(on);
-          if (on) clearSimReadingIfPresent();
         }
       };
       ws.onclose = () => {
@@ -702,67 +695,9 @@ export default function App() {
   }, [otaOpen]);
 
   useEffect(() => {
-    if (!MQTT_WS_URL) {
-      // Simulation mode: lets the localhost UI be exercised before EMQX credentials exist.
-      let level = 64;
-      const tick = () => {
-        // USB/bridge tersambung: bacaan simulasi berhenti total (tidak menimpa data asli).
-        if (usbConnectedRef.current || bridgeWsRef.current) return;
-        level = clamp(level + (Math.random() - 0.47) * 3.2, 6, 95);
-        const distanceCm = SIM_EMPTY_CM - ((level / 100) * (SIM_EMPTY_CM - SIM_FULL_CM));
-        pushReading({
-          levelPercent: level,
-          distanceCm,
-          candidateDistanceCm: distanceCm,
-          waterHeightCm: SIM_EMPTY_CM - distanceCm,
-          volumeLiter: null,
-          sensorEmptyCm: SIM_EMPTY_CM,
-          sensorFullCm: SIM_FULL_CM,
-          valid: true,
-          stale: false,
-          quality: 'good',
-          qualityScore: 88,
-          spreadCm: 0.42,
-          firmwareVersion: '0.1.0-sim',
-          levelState: level < 15 ? 'kritis' : level < 30 ? 'rendah' : level < 85 ? 'normal' : level < 95 ? 'hampir-penuh' : 'penuh',
-          sensorHealth: 'ok',
-          tankCapacityLiters: null,
-          vinMv: 4990,
-          vbatMv: 3870,
-          chipTempC: 47.5,
-          tempC: 28,
-          bootCount: 12,
-          brownoutCount: 1,
-          wdtCount: 0,
-          panicCount: 0,
-          resetReason: 'POWERON',
-          uptimeMs: Math.floor(performance.now()),
-          epochSec: Math.floor(Date.now() / 1000),
-          ntpSynced: false,
-          device: 'esp32-toren-01',
-        });
-      };
-      tick();
-      const id = setInterval(tick, 1500);
-
-      const simLogTexts = [
-        '[000123][INFO ][BOOT ] ESP32 Toren Air v0.1.0-ota | Reset=POWERON heap=231240B',
-        "[000456][INFO ][WIFI ] Terhubung ke 'Rumah-2.4G' | IP=192.168.1.42 RSSI=-54 dBm",
-        '[000789][INFO ][MQTT ] Terhubung ke broker.emqxcloud.com:8883 (TLS=ya)',
-        '[001120][DEBUG][SENS ] burst valid=15/15 inlier=14 rejected=1 kandidat=62.4cm stabil=62.1cm spread=0.38cm quality=excellent(93)',
-        '[001450][INFO ][OTA  ] Sudah versi terbaru (rilis v0.1.0, berjalan 0.1.0).',
-      ];
-      let simLogIndex = 0;
-      const logId = setInterval(() => {
-        if (!usbConnectedRef.current && !bridgeWsRef.current) pushLogText(simLogTexts[simLogIndex % simLogTexts.length]);
-        simLogIndex++;
-      }, 3500);
-
-      return () => {
-        clearInterval(id);
-        clearInterval(logId);
-      };
-    }
+    // Hanya dua mode data nyata: USB lokal (bridge/WebSerial) atau MQTT web.
+    // Tanpa keduanya dashboard OFFLINE — tidak ada data simulasi.
+    if (!MQTT_WS_URL) return undefined;
 
     const client = mqtt.connect(MQTT_WS_URL, {
       username: MQTT_USERNAME || undefined,
@@ -810,24 +745,7 @@ export default function App() {
     return history.filter((p) => p.t >= cutoff);
   }, [history, range]);
 
-  const visibleLogs = useMemo(() => {
-    const q = logQuery.trim().toLowerCase();
-    return logs.filter((l) => {
-      if (logFilter !== 'ALL' && l.level !== logFilter) return false;
-      if (!q) return true;
-      return `${l.level} ${l.tag} ${l.message}`.toLowerCase().includes(q);
-    });
-  }, [logs, logFilter, logQuery]);
-
-  const copyLogs = async () => {
-    try {
-      await navigator.clipboard.writeText(visibleLogs.map((l) => l.raw).join('\n'));
-      setLogCopied(true);
-      setTimeout(() => setLogCopied(false), 1500);
-    } catch {
-      // Clipboard unavailable (permissions); selection/copy manually remains possible.
-    }
-  };
+  // (visibleLogs/copyLogs kini internal LogPanel)
 
   const fakeUp = () => String(Date.now() % 1000000).padStart(6, '0');
 
@@ -905,33 +823,8 @@ export default function App() {
       pushLogText(`[${fakeUp()}][WARN ][CMD ] ${label} tidak terkirim: MQTT belum terhubung ke broker.`);
       return;
     }
-    pushLogText(`[${fakeUp()}][INFO ][CMD ] ${label} dijalankan (simulasi): ${cmd}`);
-    registerPendingCmd(label, cmd);
-    if (cmd.startsWith('ping')) {
-      pushLogText(`[${fakeUp()}][INFO ][PONG ] up=${Math.floor(performance.now())}ms heap=198000B rssi=-54 dBm (simulasi)`);
-    } else if (cmd === 'wifi status') {
-      pushLogText(`[${fakeUp()}][INFO ][WIFI ] Status WiFi: terhubung ssid='Rumah-2.4G' ip=192.168.1.42 RSSI=-54 dBm CH=6 (simulasi)`);
-    } else if (cmd === 'mqtt status') {
-      pushLogText(`[${fakeUp()}][INFO ][MQTT ] Status MQTT: terhubung broker=broker.emqxcloud.com:8883 topik=${MQTT_TOPIC} (simulasi)`);
-    } else if (cmd === 'sensor') {
-      pushLogText(`[${fakeUp()}][DEBUG][SENS ] burst valid=15/15 inlier=14 kandidat=54.6cm kualitas=good(88) (simulasi)`);
-    } else if (cmd === 'power') {
-      pushLogText(`[${fakeUp()}][INFO ][PWR  ] Kelistrikan: input=5.01 V baterai=3.87 V suhu-chip=47.5C (simulasi)`);
-    } else if (cmd.startsWith('volcal')) {
-      pushLogText(`[${fakeUp()}][INFO ][VOL  ] Kalibrasi tuang (simulasi): ${cmd}`);
-    } else if (cmd === 'ota') {
-      const steps = [
-        [350, `[${fakeUp()}][INFO ][OTA  ] Memeriksa GitHub Releases... (simulasi)`],
-        [1100, `[${fakeUp()}][WARN ][OTA  ] Update tersedia: 0.1.0 -> 0.2.0 (simulasi)`],
-        [1700, `[${fakeUp()}][INFO ][OTA  ] Mengunduh firmware dari GitHub Releases... (simulasi)`],
-        [2400, `[${fakeUp()}][INFO ][OTA  ] Progres 25% (327680/1346900 byte) (simulasi)`],
-        [3200, `[${fakeUp()}][INFO ][OTA  ] Progres 55% (720000/1346900 byte) (simulasi)`],
-        [4000, `[${fakeUp()}][INFO ][OTA  ] Progres 85% (1110000/1346900 byte) (simulasi)`],
-        [4600, `[${fakeUp()}][INFO ][OTA  ] Progres 100% (1346900/1346900 byte) (simulasi)`],
-        [5200, `[${fakeUp()}][INFO ][OTA  ] Firmware baru tertulis utuh. Restart ke versi baru... (simulasi)`],
-      ];
-      steps.forEach(([delayMs, line]) => setTimeout(() => pushLogText(line), delayMs));
-    }
+    // Offline: tidak ada transport nyata (USB/MQTT) — gagal langsung, tanpa simulasi.
+    pushLogText(`[${fakeUp()}][WARN ][CMD ] ${label} tidak terhubung ke device — perintah tidak dikirim: ${cmd}`);
   };
 
   const disconnectUsb = async () => {
@@ -996,7 +889,6 @@ export default function App() {
       usbWriterRef.current = port.writable.getWriter();
       usbConnectedRef.current = true;
       setUsbConnected(true);
-      clearSimReadingIfPresent();
       pushLogText(
         `[${fakeUp()}][INFO ][USB  ] Terhubung ke USB serial 115200. Tombol Ping/Cek WiFi/Cek MQTT kini lewat kabel USB.`,
       );
@@ -1088,16 +980,7 @@ export default function App() {
     }
   };
 
-  const downloadLogs = () => {
-    const text = logs.map((l) => l.raw).join('\n');
-    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `toren-log-${new Date().toISOString().replace(/[:.]/g, '-')}.log`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
+  // (downloadLogs kini internal LogPanel)
 
   const submitOta = (e) => {
     e.preventDefault();
@@ -1174,6 +1057,12 @@ export default function App() {
     requestAnimationFrame(() => requestAnimationFrame(() => {
       document.getElementById('ringkasan')?.scrollIntoView({ behavior: 'auto' });
     }));
+  };
+  // Sheet OTA hanya dirender di cabang dashboard; dari halaman log, buka
+  // sheet lalu pindah ke dashboard agar sheet langsung terlihat.
+  const openOtaFromLogPage = () => {
+    openOtaSheet();
+    goDashboard();
   };
   const heroValue =
     heroUnit === 'cm'
@@ -1364,13 +1253,15 @@ export default function App() {
         ? 'Tidak ada log OTA dari perangkat selama 60 detik. Penyebab umum: broker MQTT belum terhubung, topik perintah salah, atau perangkat offline.'
         : 'Menunggu log OTA dari perangkat…';
 
-  const connLabel = {
-    simulated: 'Simulasi',
-    connecting: 'Menghubungkan…',
-    connected: 'Terhubung',
-    disconnected: 'Terputus',
-    error: 'Error koneksi',
-  }[connection];
+  const connLabel = usbConnected
+    ? 'USB Terhubung'
+    : {
+        connecting: 'Menghubungkan…',
+        connected: 'Terhubung',
+        disconnected: 'Offline',
+        error: 'Offline',
+        offline: 'Offline',
+      }[connection] || 'Offline';
 
   const fmt = (v, suffix = '') => (v == null ? '—' : `${v.toFixed(1)} ${suffix}`.trim());
 
@@ -1392,9 +1283,7 @@ export default function App() {
 
         <nav className="nav-links" aria-label="Navigasi halaman">
           <a href="#ringkasan" className={`nav-link${view === VIEW_DASHBOARD ? ' active' : ''}`} aria-current={view === VIEW_DASHBOARD ? 'page' : undefined}>{Icons.gauge}<span>Ringkasan</span></a>
-          <a href="#riwayat" className="nav-link">{Icons.chart}<span>Riwayat</span></a>
-          <a href="#logserial" className="nav-link">{Icons.terminal}<span>Log Serial</span></a>
-          <a href="#perangkat" className="nav-link">{Icons.cpu}<span>Perangkat</span></a>
+          <a href="#/log" className={`nav-link${view === VIEW_LOG ? ' active' : ''}`} aria-current={view === VIEW_LOG ? 'page' : undefined}>{Icons.terminal}<span>Log Serial</span></a>
           <a href="#/3d" className={`nav-link${view === VIEW_TANK3D ? ' active' : ''}`} aria-current={view === VIEW_TANK3D ? 'page' : undefined}>{Icons.droplet}<span>Tangki 3D</span></a>
           <a href="#/ultrasonic" className={`nav-link${view === VIEW_ULTRASONIC ? ' active' : ''}`} aria-current={view === VIEW_ULTRASONIC ? 'page' : undefined}>{Icons.waves}<span>Uji Ultrasonik</span></a>
         </nav>
@@ -1425,7 +1314,7 @@ export default function App() {
           <button type="button" className="icon-btn" onClick={toggleFullscreen} title="Layar penuh" aria-label="Layar penuh">
             {Icons.expand}
           </button>
-          <span className={`env-badge ${APP_ENV_LABEL.toLowerCase()}`} title={IS_DEV_SERVER ? 'Development — localhost, MQTT mati (simulasi)' : 'Production'}>
+          <span className={`env-badge ${APP_ENV_LABEL.toLowerCase()}`} title={IS_DEV_SERVER ? 'Development — localhost (USB/MQTT nyata, tanpa simulasi)' : 'Production'}>
             {APP_ENV_LABEL}
           </span>
           {!IS_DEV_SERVER && (
@@ -1438,7 +1327,7 @@ export default function App() {
               <span className="apk-btn-label">APK</span>
             </a>
           )}
-          <div className={`status-pill ${connection}`} role="status">
+          <div className={`status-pill ${usbConnected ? 'connected' : connection}${connLabel.length > 7 ? ' pill-long' : ''}`} role="status">
             <span className="status-dot" />
             {connLabel}
           </div>
@@ -1448,7 +1337,26 @@ export default function App() {
 
       {isPageView(view) ? (
         <>
-          {view === VIEW_TANK3D ? (
+          {view === VIEW_LOG ? (
+            <Suspense fallback={<div className="secondary-text">Memuat log serial…</div>}>
+              <LogPage
+                logs={logs}
+                mqttLogTopic={MQTT_LOG_TOPIC}
+                usbSupported={USB_SUPPORTED}
+                isDevServer={IS_DEV_SERVER}
+                usbConnected={usbConnected}
+                bridgeLink={bridgeLink}
+                onConnectUsb={connectUsb}
+                onDisconnectUsb={disconnectUsb}
+                onCommand={deviceCommand}
+                onOpenOta={openOtaFromLogPage}
+                onPausedChange={handleLogPausedChange}
+                onClearLogs={() => setLogs([])}
+                onBack={goDashboard}
+                envLabel={APP_ENV_LABEL}
+              />
+            </Suspense>
+          ) : view === VIEW_TANK3D ? (
             WEBGL2_OK ? (
               <Tank3DErrorBoundary
                 key="tank3d"
@@ -1473,7 +1381,7 @@ export default function App() {
                     volumeLiter={effectiveVolume ?? null}
                     tankCapacityLiters={effectiveCapacity || null}
                     diameterCm={tankDiameterCm}
-                    autoRotate={tank3dAutoRotate}
+                    autoRotate={true}
                     onBack={goDashboard}
                     envLabel={APP_ENV_LABEL}
                   />
@@ -1586,58 +1494,7 @@ export default function App() {
           </div>
         </section>
 
-        <section className="card tank3d-card" aria-label="Visualisasi 3D toren dan jangkauan ultrasonik">
-          <div className="card-header">
-            <h2>Visualisasi Toren 3D</h2>
-            <div className="header-actions">
-              <button
-                type="button"
-                className={`pill-btn small${tank3dAutoRotate ? ' usb-on' : ''}`}
-                aria-pressed={tank3dAutoRotate}
-                onClick={() => setTank3dAutoRotate((v) => !v)}
-                title="Putar kamera otomatis mengelilingi toren (seret untuk memutar manual)"
-              >
-                Putar otomatis
-              </button>
-            </div>
-          </div>
-          {WEBGL2_OK ? (
-            <Tank3DErrorBoundary
-              fallback={
-                <div className="secondary-text">
-                  Visualisasi 3D gagal dimuat di perangkat ini. Gauge 2D di atas tetap menampilkan level,
-                  jarak, dan volume.
-                </div>
-              }
-            >
-              <Suspense fallback={<div className="secondary-text">Memuat visualisasi 3D…</div>}>
-                <Tank3D
-                  levelPercent={reading?.levelPercent ?? null}
-                  distanceCm={reading?.distanceCm ?? null}
-                  sensorEmptyCm={reading?.sensorEmptyCm ?? 120}
-                  sensorFullCm={reading?.sensorFullCm ?? 20}
-                  valid={reading ? reading.valid : undefined}
-                  stale={reading?.stale ?? false}
-                  quality={reading?.quality ?? null}
-                  volumeLiter={effectiveVolume ?? null}
-                  tankCapacityLiters={effectiveCapacity || null}
-                  diameterCm={tankDiameterCm}
-                  autoRotate={tank3dAutoRotate}
-                />
-              </Suspense>
-            </Tank3DErrorBoundary>
-          ) : (
-            <div className="secondary-text">
-              Visualisasi 3D tidak tersedia — browser/perangkat ini tidak mendukung WebGL2. Gauge 2D di atas
-              tetap menampilkan level, jarak, dan volume.
-            </div>
-          )}
-          <p className="secondary-text">
-            Seret untuk memutar · gulir/cubit untuk zoom. Cone biru = pancaran HC-SR04 dari tutup toren; jarak
-            ultrasonik (cm) diukur dari sensor ke permukaan air — zona buta &lt; 2 cm, maksimum 400 cm.
-            Diameter toren pada model diperkirakan dari kapasitas yang diatur (bila ada).
-          </p>
-        </section>
+        {/* 3D hanya di halaman khusus #/3d dan #/ultrasonic — tidak ada panel 3D di dashboard. */}
 
         <section className="card grouped stats-section" aria-label="Detail pengukuran">
           <div className="group-row">
@@ -1709,119 +1566,20 @@ export default function App() {
         </section>
 
         <section id="logserial" className="card log-card" aria-label="Log serial ESP32">
-          <div className="log-head">
-            <div className="log-title-row">
-              <h2>Log Serial</h2>
-              <span className="secondary-text log-topic">{MQTT_LOG_TOPIC}</span>
-            </div>
-            <div className="log-controls">
-              {(USB_SUPPORTED || IS_DEV_SERVER) && (
-                <button
-                  type="button"
-                  className={`pill-btn${usbConnected ? ' usb-on' : ''}`}
-                  onClick={usbConnected || bridgeLink ? disconnectUsb : connectUsb}
-                  title={
-                    bridgeLink && !usbConnected
-                      ? 'Bridge USB lokal terhubung, ESP belum tercolok — klik untuk memutus bridge'
-                      : 'Hubungkan dashboard ke log USB ESP32 (bridge lokal / Web Serial Chrome/Edge)'
-                  }
-                >
-                  {usbConnected
-                    ? 'USB Terhubung'
-                    : bridgeLink
-                      ? 'USB Bridge (menunggu ESP)'
-                      : 'Hubungkan USB'}
-                </button>
-              )}
-              <label className="log-search">
-                {Icons.search}
-                <input
-                  type="search"
-                  value={logQuery}
-                  onChange={(e) => setLogQuery(e.target.value)}
-                  placeholder="Cari log…"
-                  aria-label="Cari isi log"
-                />
-              </label>
-              <div className="segmented" role="tablist" aria-label="Filter level log">
-                {[
-                  ['ALL', 'Semua'],
-                  ['INFO', 'Info'],
-                  ['WARN', 'Warn'],
-                  ['ERROR', 'Error'],
-                  ['DEBUG', 'Debug'],
-                ].map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    role="tab"
-                    aria-selected={logFilter === key}
-                    className={logFilter === key ? 'selected' : ''}
-                    onClick={() => setLogFilter(key)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-              <button type="button" className="pill-btn" onClick={toggleLogPaused}>
-                {logPaused ? 'Lanjut' : 'Jeda'}
-              </button>
-              <button type="button" className={`pill-btn${logCopied ? ' copied' : ''}`} onClick={copyLogs}>
-                {logCopied ? 'Disalin' : 'Salin'}
-              </button>
-              <button type="button" className="pill-btn" onClick={downloadLogs}>
-                Unduh
-              </button>
-              <button type="button" className="pill-btn" onClick={() => setLogs([])}>
-                Bersih
-              </button>
-              <span className="cmd-sep" aria-hidden="true" />
-              <button type="button" className="pill-btn cmd-btn" onClick={() => deviceCommand('Ping', 'ping dari-dashboard')}>
-                Ping
-              </button>
-              <button type="button" className="pill-btn cmd-btn" onClick={() => deviceCommand('Cek WiFi', 'wifi status')}>
-                Cek WiFi
-              </button>
-              <button type="button" className="pill-btn cmd-btn" onClick={() => deviceCommand('Cek MQTT', 'mqtt status')}>
-                Cek MQTT
-              </button>
-              <button type="button" className="pill-btn cmd-btn" onClick={() => deviceCommand('Cek listrik', 'power')}>
-                Listrik
-              </button>
-              <button type="button" className="pill-btn cmd-btn" onClick={() => deviceCommand('Ukur sensor', 'sensor')}>
-                Sensor
-              </button>
-              <button
-                type="button"
-                className="pill-btn cmd-btn ota-btn"
-                onClick={() => {
-                  setOtaError('');
-                  setOtaPassword('');
-                  setOtaOpen(true);
-                }}
-              >
-                {Icons.update} OTA
-              </button>
-            </div>
-          </div>
-
-          <div className="log-viewport" ref={logViewportRef} aria-live="polite">
-            {visibleLogs.length === 0 ? (
-              <div className="log-empty">Belum ada log. Log boot ESP32 muncul di sini setelah MQTT terhubung.</div>
-            ) : (
-              visibleLogs.map((entry, i) => (
-                <div className="log-row" key={`${entry.receivedAt.getTime()}-${i}`}>
-                  <span className="log-time">{entry.receivedAt.toLocaleTimeString('id-ID')}</span>
-                  <span className={`log-level level-${entry.level.toLowerCase()}`}>{entry.level}</span>
-                  <span className="log-tag">{entry.tag}</span>
-                  <span className="log-msg">{entry.message}</span>
-                </div>
-              ))
-            )}
-          </div>
-          <p className="secondary-text log-note">
-            Serial USB 115200 · web LAN <span className="mono-sm">/logs</span> · MQTT <span className="mono-sm">{MQTT_LOG_TOPIC}</span>
-          </p>
+          <LogPanel
+            logs={logs}
+            mqttLogTopic={MQTT_LOG_TOPIC}
+            usbSupported={USB_SUPPORTED}
+            isDevServer={IS_DEV_SERVER}
+            usbConnected={usbConnected}
+            bridgeLink={bridgeLink}
+            onConnectUsb={connectUsb}
+            onDisconnectUsb={disconnectUsb}
+            onCommand={deviceCommand}
+            onOpenOta={openOtaSheet}
+            onPausedChange={handleLogPausedChange}
+            onClearLogs={() => setLogs([])}
+          />
         </section>
 
         <section id="perangkat" className="card grouped" aria-label="Perangkat">

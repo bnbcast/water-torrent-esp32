@@ -83,8 +83,8 @@ export default function UltrasonicTestPage({
   return (
     <main className="tp-page">
       <header className="tp-header">
-        <button type="button" className="pill-btn" onClick={onBack}>
-          ← Dashboard
+        <button type="button" className="pill-btn tp-back" aria-label="Kembali ke Dashboard" onClick={onBack}>
+          <span aria-hidden="true">←</span> <span className="tp-back-label">Dashboard</span>
         </button>
         <h1 ref={headingRef} tabIndex={-1} className="tp-title">
           Uji Ultrasonik
