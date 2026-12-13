@@ -19,6 +19,7 @@ export default function Tank3DPage({
   className = '',
   onBack,
   envLabel,
+  envOffline = false,
 }) {
   const headingRef = useRef(null);
   const [autoRotateOn, setAutoRotateOn] = useState(autoRotate);
@@ -36,7 +37,7 @@ export default function Tank3DPage({
         <h1 ref={headingRef} tabIndex={-1} className="tp-title">
           Tangki 3D
         </h1>
-        {envLabel ? <span className={`env-badge${envLabel === 'PROD' ? ' prod' : ''}`}>{envLabel}</span> : null}
+        {envLabel ? <span className={`env-badge${envLabel === 'PROD' ? ' prod' : ''}${envOffline ? ' is-offline' : ''}`}>{envLabel}</span> : null}
         <div className="header-actions tp-controls">
           <button
             type="button"

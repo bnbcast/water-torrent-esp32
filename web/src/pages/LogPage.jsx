@@ -18,6 +18,7 @@ export default function LogPage({
   onClearLogs,
   onBack,
   envLabel,
+  envOffline = false,
 }) {
   const headingRef = useRef(null);
 
@@ -26,7 +27,7 @@ export default function LogPage({
   }, []);
 
   return (
-    <main className="tp-page">
+    <main className="tp-page tp-log-page">
       <header className="tp-header">
         <button type="button" className="pill-btn tp-back" aria-label="Kembali ke Dashboard" onClick={onBack}>
           <span aria-hidden="true">←</span> <span className="tp-back-label">Dashboard</span>
@@ -34,7 +35,7 @@ export default function LogPage({
         <h1 ref={headingRef} tabIndex={-1} className="tp-title">
           Log Serial
         </h1>
-        {envLabel ? <span className={`env-badge${envLabel === 'PROD' ? ' prod' : ''}`}>{envLabel}</span> : null}
+        {envLabel ? <span className={`env-badge${envLabel === 'PROD' ? ' prod' : ''}${envOffline ? ' is-offline' : ''}`}>{envLabel}</span> : null}
       </header>
 
       <section className="card log-card tp-log-wrap" aria-label="Log serial ESP32 layar penuh">

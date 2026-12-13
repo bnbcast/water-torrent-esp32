@@ -480,6 +480,7 @@ export default function UltrasonicBench3D({
     let scene;
     let camera;
     let envRT = null;
+    let envTimer = null;
     const state = {
       bench: null,
       renderer: null,
@@ -516,18 +517,25 @@ export default function UltrasonicBench3D({
 
       scene = new THREE.Scene();
       scene.background = null;
-      // One-time PMREM environment (RoomEnvironment) so the metal transducer
-      // cans get believable IBL reflections. Generator is disposed
-      // immediately; envRT lives for the scene lifetime.
-      try {
-        const pmrem = new THREE.PMREMGenerator(renderer);
-        envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
-        scene.environment = envRT.texture;
-        if ('environmentIntensity' in scene) scene.environmentIntensity = 0.65;
-        pmrem.dispose();
-      } catch {
-        envRT = null; // environment is an enhancement; scene works without it
-      }
+      // PMREM environment (RoomEnvironment) untuk refleksi IBL kaleng transducer.
+      // Bake DITUNDA setelah frame pertama agar pindah tab tidak tersendat;
+      // generator dibuang langsung, envRT hidup seumur scene.
+      envTimer = setTimeout(() => {
+        if (state.disposed) return;
+        try {
+          const pmrem = new THREE.PMREMGenerator(renderer);
+          envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
+          scene.environment = envRT.texture;
+          if ('environmentIntensity' in scene) scene.environmentIntensity = 0.65;
+          pmrem.dispose();
+          scene.traverse((o) => {
+            const m = o.material;
+            if (m) (Array.isArray(m) ? m : [m]).forEach((mm) => { if (mm) mm.needsUpdate = true; });
+          });
+        } catch {
+          envRT = null; // environment is an enhancement; scene works without it
+        }
+      }, 60);
       camera = new THREE.PerspectiveCamera(42, 1, 1, 2000);
 
       const hemi = new THREE.HemisphereLight(0xffffff, 0x334155, 1.15);
@@ -588,6 +596,7 @@ export default function UltrasonicBench3D({
       if (resizeObserver) resizeObserver.disconnect();
       if (intersectionObserver) intersectionObserver.disconnect();
       if (scene) disposeObject(scene);
+      if (envTimer) clearTimeout(envTimer);
       if (envRT) envRT.dispose();
       renderer.dispose();
       if (renderer.domElement.parentElement === wrap) wrap.removeChild(renderer.domElement);
@@ -602,6 +611,7 @@ export default function UltrasonicBench3D({
       if (intersectionObserver) intersectionObserver.disconnect();
       if (controls) controls.dispose();
       if (scene) disposeObject(scene);
+      if (envTimer) clearTimeout(envTimer);
       if (envRT) envRT.dispose();
       renderer.dispose();
       if (renderer.domElement.parentElement === wrap) wrap.removeChild(renderer.domElement);
@@ -619,10 +629,13 @@ export default function UltrasonicBench3D({
     state.bench = built;
   }, [webglFailed]);
 
-  // --- Reframe whenever the visual distance changes ---
+  // --- Reframe hanya saat jarak visual berubah berarti (>5 cm dari framing terakhir) ---
+  const lastFramedDistRef = useRef(null);
   useEffect(() => {
     const state = stateRef.current;
     if (!state || webglFailed) return;
+    if (lastFramedDistRef.current != null && Math.abs(visualDistCm - lastFramedDistRef.current) <= 5) return;
+    lastFramedDistRef.current = visualDistCm;
     frameCamera(state, visualDistCm);
   }, [visualDistCm, webglFailed]);
 

@@ -26,6 +26,7 @@ export default function UltrasonicTestPage({
   tempC = null,
   onBack,
   envLabel,
+  envOffline = false,
 }) {
   const headingRef = useRef(null);
   const sweepIntervalRef = useRef(null);
@@ -89,7 +90,7 @@ export default function UltrasonicTestPage({
         <h1 ref={headingRef} tabIndex={-1} className="tp-title">
           Uji Ultrasonik
         </h1>
-        {envLabel ? <span className={`env-badge${envLabel === 'PROD' ? ' prod' : ''}`}>{envLabel}</span> : null}
+        {envLabel ? <span className={`env-badge${envLabel === 'PROD' ? ' prod' : ''}${envOffline ? ' is-offline' : ''}`}>{envLabel}</span> : null}
       </header>
 
       <div className="tp-controls">

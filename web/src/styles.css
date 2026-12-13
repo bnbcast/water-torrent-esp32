@@ -1260,3 +1260,21 @@ body::before {
   .navbar .status-pill.pill-long { font-size: 0; gap: 0; padding: 5px 7px; }
   .pill-btn.small { min-height: 36px; }
 }
+
+/* Badge env tidak hijau saat device offline (LWT offline / tak terhubung). */
+.env-badge.is-offline {
+  background: color-mix(in srgb, var(--system-red) 16%, transparent);
+  color: var(--system-red);
+}
+
+/* Kartu 50 event terakhir di Ringkasan (log penuh tetap di halaman #/log). */
+.events-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.events-list { display: flex; flex-direction: column; max-height: 320px; overflow-y: auto; }
+.evt-row { display: grid; grid-template-columns: 66px 54px 66px minmax(0, 1fr); gap: 8px; align-items: baseline; font-size: 12px; padding: 3px 2px; border-bottom: 1px solid var(--separator); }
+.evt-row:last-child { border-bottom: none; }
+.evt-time { color: var(--tertiary-label); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.evt-msg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+@media (max-width: 640px) {
+  .evt-row { grid-template-columns: 58px 48px 58px minmax(0, 1fr); font-size: 11px; gap: 6px; }
+  .events-list { max-height: 260px; }
+}

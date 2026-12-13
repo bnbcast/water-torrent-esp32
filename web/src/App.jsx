@@ -3,7 +3,7 @@ import mqtt from 'mqtt';
 import { useHashView } from './hooks/useHashView.js';
 import { VIEW_DASHBOARD, VIEW_LOG, VIEW_TANK3D, VIEW_ULTRASONIC, isPageView } from './lib/viewRouter.js';
 import NoWebGLCard from './components/NoWebGLCard.jsx';
-import LogPanel from './components/LogPanel.jsx';
+// LogPanel kini hanya dipakai halaman khusus #/log.
 
 // Dev (Vite dev server / localhost): data REAL bila VITE_MQTT_WS_URL diisi
 // (.env.local) + log/perintah USB lewat bridge lokal; tanpa keduanya OFFLINE.
@@ -1064,6 +1064,15 @@ export default function App() {
     openOtaSheet();
     goDashboard();
   };
+  // Preload chunk halaman 3D saat idle agar pindah tab instan (hanya bila WebGL2 ada).
+  useEffect(() => {
+    if (!WEBGL2_OK) return undefined;
+    const id = setTimeout(() => {
+      import('./pages/Tank3DPage.jsx').catch(() => {});
+      import('./pages/UltrasonicTestPage.jsx').catch(() => {});
+    }, 2500);
+    return () => clearTimeout(id);
+  }, []);
   const heroValue =
     heroUnit === 'cm'
       ? reading?.waterHeightCm != null
@@ -1253,15 +1262,19 @@ export default function App() {
         ? 'Tidak ada log OTA dari perangkat selama 60 detik. Penyebab umum: broker MQTT belum terhubung, topik perintah salah, atau perangkat offline.'
         : 'Menunggu log OTA dari perangkat…';
 
+  const deviceOffline = !usbConnected && (connection !== 'connected' || deviceStatus === 'offline');
   const connLabel = usbConnected
     ? 'USB Terhubung'
-    : {
-        connecting: 'Menghubungkan…',
-        connected: 'Terhubung',
-        disconnected: 'Offline',
-        error: 'Offline',
-        offline: 'Offline',
-      }[connection] || 'Offline';
+    : connection === 'connected' && deviceStatus !== 'offline'
+      ? 'Terhubung'
+      : connection === 'connecting'
+        ? 'Menghubungkan…'
+        : 'Offline';
+  const connClass = usbConnected || (connection === 'connected' && deviceStatus !== 'offline')
+    ? 'connected'
+    : connection === 'connecting'
+      ? 'connecting'
+      : 'disconnected';
 
   const fmt = (v, suffix = '') => (v == null ? '—' : `${v.toFixed(1)} ${suffix}`.trim());
 
@@ -1269,9 +1282,7 @@ export default function App() {
     <div className="app-shell">
       <header className="navbar">
         <div className="nav-left">
-          <div className="traffic-lights" aria-hidden="true">
-            <span className="tl red" /><span className="tl yellow" /><span className="tl green" />
-          </div>
+          {/* Lampu traffic-light macOS dihapus dari navbar. */}
           <div className="brand">
             <div className="brand-icon">{Icons.droplet}</div>
             <div className="brand-text">
@@ -1314,7 +1325,7 @@ export default function App() {
           <button type="button" className="icon-btn" onClick={toggleFullscreen} title="Layar penuh" aria-label="Layar penuh">
             {Icons.expand}
           </button>
-          <span className={`env-badge ${APP_ENV_LABEL.toLowerCase()}`} title={IS_DEV_SERVER ? 'Development — localhost (USB/MQTT nyata, tanpa simulasi)' : 'Production'}>
+          <span className={`env-badge ${APP_ENV_LABEL.toLowerCase()}${deviceOffline ? ' is-offline' : ''}`} title={IS_DEV_SERVER ? 'Development — localhost (USB/MQTT nyata, tanpa simulasi)' : 'Production'}>
             {APP_ENV_LABEL}
           </span>
           {!IS_DEV_SERVER && (
@@ -1327,7 +1338,7 @@ export default function App() {
               <span className="apk-btn-label">APK</span>
             </a>
           )}
-          <div className={`status-pill ${usbConnected ? 'connected' : connection}${connLabel.length > 7 ? ' pill-long' : ''}`} role="status">
+          <div className={`status-pill ${connClass}${connLabel.length > 7 ? ' pill-long' : ''}`} role="status">
             <span className="status-dot" />
             {connLabel}
           </div>
@@ -1354,6 +1365,7 @@ export default function App() {
                 onClearLogs={() => setLogs([])}
                 onBack={goDashboard}
                 envLabel={APP_ENV_LABEL}
+                envOffline={deviceOffline}
               />
             </Suspense>
           ) : view === VIEW_TANK3D ? (
@@ -1384,6 +1396,7 @@ export default function App() {
                     autoRotate={true}
                     onBack={goDashboard}
                     envLabel={APP_ENV_LABEL}
+                    envOffline={deviceOffline}
                   />
                 </Suspense>
               </Tank3DErrorBoundary>
@@ -1417,6 +1430,7 @@ export default function App() {
                   tankCapacityLiters={effectiveCapacity || null}
                   diameterCm={tankDiameterCm}
                   tempC={reading?.tempC ?? null}
+                    envOffline={deviceOffline}
                   onBack={goDashboard}
                   envLabel={APP_ENV_LABEL}
                 />
@@ -1565,21 +1579,30 @@ export default function App() {
           <HistoryChart points={visibleHistory} />
         </section>
 
-        <section id="logserial" className="card log-card" aria-label="Log serial ESP32">
-          <LogPanel
-            logs={logs}
-            mqttLogTopic={MQTT_LOG_TOPIC}
-            usbSupported={USB_SUPPORTED}
-            isDevServer={IS_DEV_SERVER}
-            usbConnected={usbConnected}
-            bridgeLink={bridgeLink}
-            onConnectUsb={connectUsb}
-            onDisconnectUsb={disconnectUsb}
-            onCommand={deviceCommand}
-            onOpenOta={openOtaSheet}
-            onPausedChange={handleLogPausedChange}
-            onClearLogs={() => setLogs([])}
-          />
+        <section id="logserial" className="card log-card events-card" aria-label="50 event terakhir">
+          <div className="events-head">
+            <h2>Event Terakhir</h2>
+            <a className="pill-btn small" href="#/log">Buka Log Serial</a>
+          </div>
+          <div className="events-list">
+            {logs.length === 0 ? (
+              <div className="log-empty">
+                Belum ada event. {usbConnected || connection === 'connected' ? 'Menunggu log dari device…' : 'Tidak terhubung ke USB/MQTT.'}
+              </div>
+            ) : (
+              logs.slice(-50).map((entry, i) => (
+                <div className="evt-row" key={`${entry.receivedAt.getTime()}-${i}`}>
+                  <span className="evt-time">{entry.receivedAt.toLocaleTimeString('id-ID')}</span>
+                  <span className={`log-level level-${entry.level.toLowerCase()}`}>{entry.level}</span>
+                  <span className="log-tag">{entry.tag}</span>
+                  <span className="evt-msg">{entry.message}</span>
+                </div>
+              ))
+            )}
+          </div>
+          <p className="secondary-text log-note">
+            50 event terakhir · log lengkap (filter/cari/unduh) di <a href="#/log">halaman Log Serial</a>
+          </p>
         </section>
 
         <section id="perangkat" className="card grouped" aria-label="Perangkat">

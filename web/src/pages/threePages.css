@@ -185,9 +185,15 @@
   .tp-distance-lg { font-size: 26px; }
 }
 
-/* Halaman log khusus (#/log): viewport mengisi tinggi halaman. */
-.tp-log-wrap { display: flex; flex-direction: column; min-height: 0; }
+/* Halaman log khusus (#/log): layar penuh di desktop, viewport mengisi sisa
+   tinggi, kontrol membungkus (wrap) — tidak ada scroll horizontal. */
+.tp-log-wrap { display: flex; flex-direction: column; min-height: 0; flex: 1; }
 .tp-log-wrap .log-viewport { flex: 1; min-height: 300px; }
+.tp-log-wrap .log-controls { flex-wrap: wrap; overflow: visible; }
+@media (min-width: 640px) {
+  .tp-log-page { height: 100dvh; overflow: hidden; }
+  .tp-log-wrap .log-viewport { min-height: 0; }
+}
 @media (max-width: 640px) {
   .tp-log-wrap .log-viewport { min-height: 320px; }
 }
