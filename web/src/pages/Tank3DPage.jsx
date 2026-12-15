@@ -69,6 +69,11 @@ export default function Tank3DPage({
         />
       </section>
 
+      <p className="secondary-text tp-hint">
+        Seret untuk memutar (orbit) · gulir/cubit untuk zoom. Cone biru = pancaran HC-SR04 dari tutup toren;
+        jarak ultrasonik (cm) diukur dari sensor ke permukaan air — zona buta &lt; 2 cm, maksimum 400 cm.
+      </p>
+
       <HudCards
         distanceCm={distanceCm}
         levelPercent={levelPercent}
@@ -82,10 +87,7 @@ export default function Tank3DPage({
         diameterCm={diameterCm}
       />
 
-      <p className="secondary-text tp-hint">
-        Seret untuk memutar (orbit) · gulir/cubit untuk zoom. Cone biru = pancaran HC-SR04 dari tutup toren;
-        jarak ultrasonik (cm) diukur dari sensor ke permukaan air — zona buta &lt; 2 cm, maksimum 400 cm.
-      </p>
+      {/* hint orbit dipindah ke atas kartu HUD agar terlihat tanpa scroll */}
     </main>
   );
 }

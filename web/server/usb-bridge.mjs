@@ -21,6 +21,7 @@ console.log(`[bridge] ws://127.0.0.1:${BRIDGE_PORT} menunggu koneksi dashboard..
 
 let port = null;
 let buffer = '';
+let lastDataAt = Date.now();
 let retryTimer = null;
 let opening = false;
 let hasPulsed = false;
@@ -88,6 +89,7 @@ async function openPort() {
     port = new SerialPort({ path, baudRate: BAUD_RATE, autoOpen: false });
     port.on('data', (chunk) => {
       buffer += chunk.toString('utf8');
+      lastDataAt = Date.now();
       let idx;
       while ((idx = buffer.indexOf('\n')) >= 0) {
         pushLine(buffer.slice(0, idx));
@@ -140,11 +142,13 @@ function scheduleRetry() {
 }
 
 setInterval(() => {
-  if (buffer.trim()) {
+  // Hanya flush sisa parsial yang sudah idle >250ms agar baris panjang
+  // (PAYLOAD ~625 byte) tidak terpotong di tengah transmisi.
+  if (buffer.trim() && Date.now() - lastDataAt > 250) {
     pushLine(buffer);
     buffer = '';
   }
-}, 1000).unref?.();
+}, 250).unref?.();
 
 wss.on('connection', (ws) => {
   console.log('[bridge] dashboard terhubung');

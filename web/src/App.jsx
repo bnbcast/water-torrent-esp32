@@ -16,16 +16,13 @@ const MQTT_TOPIC = import.meta.env.VITE_MQTT_TOPIC || 'toren/level';
 const MQTT_USERNAME = import.meta.env.VITE_MQTT_USERNAME || '';
 const MQTT_PASSWORD = import.meta.env.VITE_MQTT_PASSWORD || '';
 // Firmware publishes leveled serial logs to "<prefix>/log" (e.g. toren/level -> toren/log).
-const MQTT_LOG_TOPIC = (() => {
-  const parts = MQTT_TOPIC.split('/');
-  parts[parts.length - 1] = 'log';
-  return parts.join('/');
-})();
+// Samakan dengan firmware mqttPrefixTopic: strip setelah '/' terakhir bila
+// posisi >0, selain itu topik utuh jadi prefix (topik tanpa slash tetap masuk akal).
 const deriveTopic = (leaf) => {
-  const parts = MQTT_TOPIC.split('/');
-  parts[parts.length - 1] = leaf;
-  return parts.join('/');
+  const slash = MQTT_TOPIC.lastIndexOf('/');
+  return (slash > 0 ? MQTT_TOPIC.slice(0, slash) : MQTT_TOPIC) + '/' + leaf;
 };
+const MQTT_LOG_TOPIC = deriveTopic('log');
 const MQTT_CMD_TOPIC = deriveTopic('cmd');
 const MQTT_STATUS_TOPIC = deriveTopic('status');
 const GITHUB_OWNER = (import.meta.env.VITE_GITHUB_OWNER || '').trim();
@@ -39,63 +36,68 @@ const APK_DOWNLOAD_URL =
 // Web Serial (Chrome/Edge): hubungkan dashboard localhost langsung ke USB ESP32.
 const USB_SUPPORTED = typeof navigator !== 'undefined' && 'serial' in navigator;
 
-// Mirrors the calibration defaults in src/main.cpp (used only in simulation mode).
+// Mirrors the calibration defaults in src/main.cpp (120/20 fallback kalibrasi).
 // (Mode simulasi dihapus: hanya USB asli dan MQTT nyata; selain itu Offline.)
+
+// localStorage aman untuk WebView terkunci (SecurityError di konteks tertentu).
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch { /* abaikan */ } };
 
 const clamp = (v, min, max) => Math.min(max, Math.max(min, v));
 
 function parsePayload(text) {
   try {
     const data = JSON.parse(text);
+    const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
     const level =
       data.levelPercent ?? data.level_percent ?? data.level ?? data.percent;
-    const hasLevel = typeof level === 'number' && !Number.isNaN(level);
+    const hasLevel = Number.isFinite(level);
     // Firmware also publishes valid:false payloads (no stable level yet, stale data).
     if (!hasLevel && data.valid !== false) return null;
     return {
       levelPercent: hasLevel ? clamp(level, 0, 100) : null,
-      distanceCm: typeof data.distanceCm === 'number' ? data.distanceCm : null,
+      distanceCm: num(data.distanceCm),
       candidateDistanceCm:
-        typeof data.candidateDistanceCm === 'number' ? data.candidateDistanceCm : null,
+        num(data.candidateDistanceCm),
       waterHeightCm:
-        typeof data.waterHeightCm === 'number' ? data.waterHeightCm : null,
+        num(data.waterHeightCm),
       volumeLiter:
-        typeof data.volumeLiter === 'number' ? data.volumeLiter : null,
+        num(data.volumeLiter),
       sensorEmptyCm:
-        typeof data.sensorEmptyCm === 'number' ? data.sensorEmptyCm : null,
+        num(data.sensorEmptyCm),
       sensorFullCm:
-        typeof data.sensorFullCm === 'number' ? data.sensorFullCm : null,
+        num(data.sensorFullCm),
       valid: data.valid !== false,
       stale: data.stale === true,
       quality: typeof data.quality === 'string' ? data.quality : null,
-      qualityScore: typeof data.qualityScore === 'number' ? data.qualityScore : null,
-      spreadCm: typeof data.spreadCm === 'number' ? data.spreadCm : null,
+      qualityScore: num(data.qualityScore),
+      spreadCm: num(data.spreadCm),
       firmwareVersion:
         typeof data.firmwareVersion === 'string' ? data.firmwareVersion : null,
       levelState: typeof data.levelState === 'string' ? data.levelState : null,
       sensorHealth:
         typeof data.sensorHealth === 'string' ? data.sensorHealth : null,
       tankCapacityLiters:
-        typeof data.tankCapacityLiters === 'number' ? data.tankCapacityLiters : null,
-      vinMv: typeof data.vinMv === 'number' ? data.vinMv : null,
-      vbatMv: typeof data.vbatMv === 'number' ? data.vbatMv : null,
-      chipTempC: typeof data.chipTempC === 'number' ? data.chipTempC : null,
-      tempC: typeof data.tempC === 'number' ? data.tempC : null,
-      bootCount: typeof data.bootCount === 'number' ? data.bootCount : null,
+        num(data.tankCapacityLiters),
+      vinMv: num(data.vinMv),
+      vbatMv: num(data.vbatMv),
+      chipTempC: num(data.chipTempC),
+      tempC: num(data.tempC),
+      bootCount: num(data.bootCount),
       brownoutCount:
-        typeof data.brownoutCount === 'number' ? data.brownoutCount : null,
-      wdtCount: typeof data.wdtCount === 'number' ? data.wdtCount : null,
-      panicCount: typeof data.panicCount === 'number' ? data.panicCount : null,
+        num(data.brownoutCount),
+      wdtCount: num(data.wdtCount),
+      panicCount: num(data.panicCount),
       resetReason:
         typeof data.resetReason === 'string' ? data.resetReason : null,
-      uptimeMs: typeof data.uptimeMs === 'number' ? data.uptimeMs : null,
-      epochSec: typeof data.epochSec === 'number' ? data.epochSec : null,
+      uptimeMs: num(data.uptimeMs),
+      epochSec: num(data.epochSec),
       ntpSynced: data.ntpSynced === true,
       device: typeof data.device === 'string' ? data.device : 'esp32-toren-01',
     };
   } catch {
     const n = Number(text);
-    return Number.isNaN(n)
+    return !Number.isFinite(n)
       ? null
       : {
           levelPercent: clamp(n, 0, 100),
@@ -472,14 +474,14 @@ export default function App() {
   const [heroUnit, setHeroUnit] = useState('%');
   // (Panel 3D inline dihapus dari dashboard; 3D hanya di halaman khusus.)
   const [localCapacity, setLocalCapacity] = useState(() => {
-    const v = Number(localStorage.getItem('toren-capacity') || 0);
+    const v = Number(lsGet('toren-capacity') || 0);
     return Number.isFinite(v) && v > 0 ? v : 0;
   });
   const [themeMode, setThemeMode] = useState(
-    () => localStorage.getItem('toren-theme') || 'system',
+    () => lsGet('toren-theme') || 'system',
   );
   const [notifyEnabled, setNotifyEnabled] = useState(
-    () => localStorage.getItem('toren-notify') === '1',
+    () => lsGet('toren-notify') === '1',
   );
   const [deviceStatus, setDeviceStatus] = useState(MQTT_WS_URL ? 'unknown' : 'offline');
   const [clockNow, setClockNow] = useState(() => new Date());
@@ -537,9 +539,13 @@ export default function App() {
   const pushReading = (r) => {
     const now = new Date();
     setReading(r);
-    setReceivedAt(now);
-    if (r.levelPercent != null) {
-      setHistory((prev) => [...prev.slice(-599), { t: now.getTime(), level: r.levelPercent }]);
+    // Bacaan stale/invalid numerik = nilai terakhir ditahan: jangan segarkan
+    // receivedAt dan jangan tambahkan titik historis baru (anti-flatline palsu).
+    if (r.valid !== false && !r.stale) {
+      setReceivedAt(now);
+      if (r.levelPercent != null) {
+        setHistory((prev) => [...prev.slice(-599), { t: now.getTime(), level: r.levelPercent }]);
+      }
     }
   };
 
@@ -675,7 +681,7 @@ export default function App() {
     const root = document.documentElement;
     if (themeMode === 'system') root.removeAttribute('data-theme');
     else root.dataset.theme = themeMode;
-    localStorage.setItem('toren-theme', themeMode);
+    lsSet('toren-theme', themeMode);
   }, [themeMode]);
 
   useEffect(() => {
@@ -800,7 +806,13 @@ export default function App() {
     // Bridge USB lokal (dev): perintah lewat kabel USB, responsnya log asli device.
     if (bridgeWsRef.current && bridgeWsRef.current.readyState === 1) {
       registerPendingCmd(label, cmd);
-      bridgeWsRef.current.send(JSON.stringify({ cmd }));
+      try {
+        bridgeWsRef.current.send(JSON.stringify({ cmd }));
+      } catch {
+        clearPendingCmd();
+        pushLogText(`[${fakeUp()}][WARN ][CMD ] ${label} gagal terkirim via USB bridge.`);
+        return;
+      }
       pushLogText(`[${fakeUp()}][INFO ][CMD ] ${label} terkirim via USB bridge: ${cmd}`);
       return;
     }
@@ -845,25 +857,28 @@ export default function App() {
       setUsbConnected(false);
       return;
     }
+    const readerToCancel = usbReaderRef.current;
+    const writerToRelease = usbWriterRef.current;
+    const portToClose = usbPortRef.current;
     usbConnectedRef.current = false;
     setUsbConnected(false);
     try {
-      await usbReaderRef.current?.cancel();
+      await readerToCancel?.cancel();
     } catch {
       // reader sudah selesai
     }
     try {
-      usbReaderRef.current?.releaseLock();
+      readerToCancel?.releaseLock();
     } catch {
       // lock sudah lepas
     }
     try {
-      usbWriterRef.current?.releaseLock();
+      writerToRelease?.releaseLock();
     } catch {
       // lock sudah lepas
     }
     try {
-      await usbPortRef.current?.close();
+      await portToClose?.close();
     } catch {
       // port sudah tertutup
     }
@@ -914,6 +929,8 @@ export default function App() {
             pushLogText(`[${fakeUp()}][WARN ][USB  ] Koneksi USB terputus: ${e?.message || e}`);
           }
         } finally {
+          buffer += decoder.decode();
+          if (buffer.trim()) pushLogText(buffer.trim());
           try {
             reader.releaseLock();
           } catch {
@@ -932,6 +949,11 @@ export default function App() {
       })();
     } catch (e) {
       if (usbPortRef.current) {
+        try {
+          usbWriterRef.current?.releaseLock();
+        } catch {
+          // lock sudah lepas
+        }
         try {
           await usbPortRef.current.close();
         } catch {
@@ -952,18 +974,23 @@ export default function App() {
   const toggleNotifications = async () => {
     if (notifyEnabled) {
       setNotifyEnabled(false);
-      localStorage.setItem('toren-notify', '0');
+      lsSet('toren-notify', '0');
       return;
     }
     if ('Notification' in window) {
-      const perm = await Notification.requestPermission();
+      let perm = 'denied';
+      try {
+        perm = await Notification.requestPermission();
+      } catch {
+        perm = 'denied';
+      }
       if (perm !== 'granted') {
         pushLogText(`[${fakeUp()}][WARN ][CMD ] Notifikasi browser ditolak izinnya.`);
         return;
       }
     }
     setNotifyEnabled(true);
-    localStorage.setItem('toren-notify', '1');
+    lsSet('toren-notify', '1');
     pushLogText(`[${fakeUp()}][INFO ][CMD ] Notifikasi peringatan level aktif.`);
   };
 
@@ -1023,20 +1050,29 @@ export default function App() {
             ? `Level KRITIS ${reading.levelPercent.toFixed(1)}%.`
             : key === 'hampir-penuh'
               ? `Level hampir penuh ${reading.levelPercent.toFixed(1)}%.`
-              : `Level kembali normal (${prev} -> normal).`;
+              : key === 'none'
+                ? 'Data sensor hilang — level tidak tersedia.'
+                : `Level kembali normal (${prev} -> normal).`;
     pushLogText(`[${up}][WARN ][EVENT] ${msg}`);
     if (notifyEnabled && 'Notification' in window && Notification.permission === 'granted') {
-      new Notification('Level Air Toren', { body: msg });
+      try {
+        new Notification('Level Air Toren', { body: msg });
+      } catch {
+        // Konstruktor Notification tidak tersedia di beberapa browser mobile.
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reading]);
 
+  const deviceOffline = !usbConnected && (connection !== 'connected' || deviceStatus === 'offline');
   const status = levelStatus(reading?.levelPercent ?? null);
   const displayStatus = reading?.stale
     ? { label: 'Data basi — sensor bermasalah', tone: 'red' }
     : reading && reading.valid === false
       ? { label: 'Sensor belum dapat echo', tone: 'red' }
-      : status;
+      : deviceOffline
+        ? { label: 'Perangkat offline', tone: 'red' }
+        : status;
   const formatVolume = (v) =>
     v == null ? '— L' : v < 1 ? `${Math.round(v * 1000)} ml` : `${v.toFixed(v < 10 ? 1 : 0)} L`;
   const effectiveCapacity = localCapacity || reading?.tankCapacityLiters || 0;
@@ -1129,7 +1165,7 @@ export default function App() {
     if (text === '') {
       if (localCapacity) {
         setLocalCapacity(0);
-        localStorage.setItem('toren-capacity', '0');
+        lsSet('toren-capacity', '0');
         setPopup({
           tone: 'info',
           title: 'Kapasitas direset',
@@ -1150,7 +1186,7 @@ export default function App() {
     const rounded = Math.round(v * 100) / 100;
     const changed = rounded !== Math.round((localCapacity || 0) * 100) / 100;
     setLocalCapacity(rounded);
-    localStorage.setItem('toren-capacity', String(rounded));
+    lsSet('toren-capacity', String(rounded));
     if (changed) {
       setPopup({
         tone: 'info',
@@ -1203,16 +1239,17 @@ export default function App() {
     }
     return pct;
   })();
-  const otaSuccess = otaLogs.some((l) => /tertulis utuh|Restart ke versi baru/i.test(l.message));
+  const otaSuccess = otaLogs.some((l) => /tertulis utuh|Restart ke versi baru|Sudah versi terbaru/i.test(l.message));
   const otaFailureLog = [...otaLogs].reverse().find(
     (l) =>
       (l.level === 'WARN' || l.level === 'ERROR') &&
-      /gagal|tidak lengkap|tidak ditemukan|tidak dikenali|tidak diketahui|tidak terkirim|HTTP \d|begin gagal|write gagal|end gagal/i.test(
+      /gagal|tidak lengkap|tidak ditemukan|tidak dikenali|tidak diketahui|tidak terkirim|tidak dikirim|HTTP \d|begin gagal|write gagal|end gagal|Lewati cek OTA|heap kontigu|kosong\/terlalu besar|tidak ada di rilis|WiFi belum terhubung/i.test(
         l.message,
       ),
   );
+  const otaLastActivityAt = otaLogs.length ? Math.max(...otaLogs.map((l) => l.receivedAt.getTime())) : otaStartedAt;
   const otaTimedOut =
-    otaProgressOpen && !otaSuccess && !otaFailureLog && otaStartedAt > 0 && clockNow.getTime() - otaStartedAt > 60000;
+    otaProgressOpen && !otaSuccess && !otaFailureLog && otaStartedAt > 0 && clockNow.getTime() - otaLastActivityAt > 60000;
   const otaStatus = otaSuccess
     ? 'berhasil'
     : otaFailureLog
@@ -1262,7 +1299,7 @@ export default function App() {
         ? 'Tidak ada log OTA dari perangkat selama 60 detik. Penyebab umum: broker MQTT belum terhubung, topik perintah salah, atau perangkat offline.'
         : 'Menunggu log OTA dari perangkat…';
 
-  const deviceOffline = !usbConnected && (connection !== 'connected' || deviceStatus === 'offline');
+  const devicePillState = usbConnected ? 'online' : connection !== 'connected' ? 'offline' : deviceStatus;
   const connLabel = usbConnected
     ? 'USB Terhubung'
     : connection === 'connected' && deviceStatus !== 'offline'
@@ -1280,6 +1317,9 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      {view === VIEW_DASHBOARD && (
+        <a className="skip-link" href="#konten">Lewati ke konten utama</a>
+      )}
       <header className="navbar">
         <div className="nav-left">
           {/* Lampu traffic-light macOS dihapus dari navbar. */}
@@ -1305,9 +1345,9 @@ export default function App() {
             {clockNow.toLocaleTimeString('id-ID')}
           </span>
           {MQTT_WS_URL && (
-            <div className={`status-pill device-${deviceStatus}`} role="status" title="Status perangkat (LWT)">
+            <div className={`status-pill device-${devicePillState}`} role="status" title="Status perangkat (LWT)">
               <span className="status-dot" />
-              {deviceStatus === 'online' ? 'Perangkat online' : deviceStatus === 'offline' ? 'Perangkat offline' : 'Perangkat ?'}
+              {devicePillState === 'online' ? 'Perangkat online' : devicePillState === 'offline' ? 'Perangkat offline' : 'Perangkat ?'}
             </div>
           )}
           <button
@@ -1343,12 +1383,20 @@ export default function App() {
             {connLabel}
           </div>
         </div>
-        <h1 className="sr-only">Level Air Toren</h1>
+        {view === VIEW_DASHBOARD && <h1 className="sr-only">Level Air Toren</h1>}
       </header>
 
       {isPageView(view) ? (
         <>
           {view === VIEW_LOG ? (
+            <Tank3DErrorBoundary
+              key="log"
+              fallback={
+                <div className="secondary-text">
+                  Halaman log gagal dimuat. <button type="button" className="pill-btn small" onClick={() => window.location.reload()}>Muat ulang</button>
+                </div>
+              }
+            >
             <Suspense fallback={<div className="secondary-text">Memuat log serial…</div>}>
               <LogPage
                 logs={logs}
@@ -1368,6 +1416,7 @@ export default function App() {
                 envOffline={deviceOffline}
               />
             </Suspense>
+            </Tank3DErrorBoundary>
           ) : view === VIEW_TANK3D ? (
             WEBGL2_OK ? (
               <Tank3DErrorBoundary
@@ -1443,7 +1492,7 @@ export default function App() {
           )}
         </>
       ) : (
-      <main className="main">
+      <main className="main" id="konten" tabIndex={-1}>
 
         <section id="ringkasan" className="hero-grid" aria-label="Ringkasan level">
           <div className="card level-card">
@@ -1909,7 +1958,7 @@ export default function App() {
                   className="pill-btn"
                   onClick={() => {
                     setLocalCapacity(0);
-                    localStorage.setItem('toren-capacity', '0');
+                    lsSet('toren-capacity', '0');
                     setEditingCapacity(false);
                     setPopup({
                       tone: 'info',

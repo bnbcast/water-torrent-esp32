@@ -531,6 +531,7 @@ export default function Tank3D({
       canvas.style.height = '100%';
       canvas.classList.add('tank3d-canvas');
       canvas.setAttribute('aria-hidden', 'true');
+      canvas.setAttribute('tabindex', '-1');
       wrap.appendChild(canvas);
 
       scene = new THREE.Scene();
@@ -540,18 +541,20 @@ export default function Tank3D({
       // tidak tersendat; generator dibuang langsung, envRT hidup seumur scene.
       envTimer = setTimeout(() => {
         if (state.disposed) return;
+        let pmrem = null;
         try {
-          const pmrem = new THREE.PMREMGenerator(renderer);
+          pmrem = new THREE.PMREMGenerator(renderer);
           envRT = pmrem.fromScene(new RoomEnvironment(), 0.04);
           scene.environment = envRT.texture;
           if ('environmentIntensity' in scene) scene.environmentIntensity = 0.65;
-          pmrem.dispose();
           scene.traverse((o) => {
             const m = o.material;
             if (m) (Array.isArray(m) ? m : [m]).forEach((mm) => { if (mm) mm.needsUpdate = true; });
           });
         } catch {
           envRT = null; // environment is an enhancement; scene works without it
+        } finally {
+          pmrem?.dispose();
         }
       }, 60);
       camera = new THREE.PerspectiveCamera(42, 1, 1, 2000);
@@ -711,6 +714,7 @@ export default function Tank3D({
   return (
     <div
       className={`tank3d-root${className ? ` ${className}` : ''}`}
+      role="img"
       aria-label={`Tangki 3D: jarak ${formatCm(displayDistCm)}, ${zoneLabel}${
         levelShown != null ? `, level ${formatPercent(levelShown)}` : ''
       }`}

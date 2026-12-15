@@ -17,7 +17,7 @@
 //   1. Boot: ESP32 mencoba WiFi yang tersimpan di NVS (timeout 15 detik).
 //   2. Jika belum ada jaringan tersimpan atau gagal connect, ESP32 menyalakan
 //      hotspot "Toren-Air-Setup-XXXX" dan captive portal di http://192.168.4.1
-//   3. Isi SSID + password WiFi (dan host/kredensial MQTT) di halaman itu,
+//   3. Isi SSID + password WiFi + GitHub OTA di halaman itu (MQTT terkunci dari firmware),
 //      tekan Simpan -> tersimpan otomatis ke NVS -> ESP32 restart -> connect.
 //   4. Boot berikutnya langsung memakai jaringan tersimpan. Hotspot hanya
 //      muncul lagi bila jaringan tersimpan gagal dihubungi saat boot.
@@ -89,7 +89,7 @@
 // ===================== KONFIGURASI DEFAULT (boleh dikosongkan) =====================
 // WiFi & GitHub OTA: default awal dari secrets.h, bisa diganti runtime lewat
 // hotspot setup (tersimpan di NVS) tanpa reflash.
-// MQTT: TERKUNCI ke default build-time dari secrets.h. Host/port/user/password/
+// MQTT: TERKUNCI build-time. Host/port/user/password dari secrets.h; topik
 // topik TIDAK dimuat dari NVS dan tidak bisa diubah dari hotspot setup/setting
 // runtime mana pun — ganti hanya via secrets.h saat build (di CI digenerate
 // dari repo variables VITE_MQTT_*). Kosongkan/isi "ISI_..." = belum ada default.
@@ -1285,6 +1285,7 @@ static bool downloadAndApplyUpdate(const String &url, int expectedSize) {
     int r = (int)stream->readBytes(buffer, want);
     if (r <= 0) {
       delay(10);
+      esp_task_wdt_reset();
       continue;
     }
     if (Update.write((uint8_t *)buffer, (size_t)r) != (size_t)r) {
@@ -1738,7 +1739,7 @@ static void handleSerialCommand(char *line) {
   LOGI("CMD", "Perintah serial diterima: %s", line);
 
   if (strcmp(line, "help") == 0) {
-    LOGI("CMD", "Perintah: help | status | wifi [scan] | mqtt | power | time | sensor [test] | tank [liter|reset] | cal [show|empty|full|reset] | volcal [start <liter>|add|done [full]|show|reset] | ota | ping [teks] | loglevel ERROR|WARN|INFO|DEBUG | restart");
+    LOGI("CMD", "Perintah: help | status | wifi [scan|status] | mqtt [status] | power/listrik | time | sensor [test] | tank [liter|auto <diameterCm>|reset] | cal [show|empty|full|reset] | volcal [start <liter>|add|done [full]|show|reset] | ota | ping [teks] | loglevel ERROR|WARN|INFO|DEBUG | restart");
   } else if (strcmp(line, "status") == 0) {
     logPeriodicDiagnostics();
     LOGI("CMD", "WiFi: %s ssid='%s' ip=%s rssi=%d | MQTT: %s %s:%d topik=%s state=%d | "

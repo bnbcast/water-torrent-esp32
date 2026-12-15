@@ -47,21 +47,7 @@ export function formatNumId(v, decimals = 1) {
   }
 }
 
-export function formatCmId(v) {
-  if (!isFiniteNumber(v)) return FALLBACK;
-  return `${formatNumId(v, 1)} cm`;
-}
-
-export function formatPercentId(v) {
-  if (!isFiniteNumber(v)) return FALLBACK;
-  return `${formatNumId(v, 1)} %`;
-}
-
-export function formatUsId(v) {
-  if (!isFiniteNumber(v)) return FALLBACK;
-  return `${formatNumId(Math.round(v), 0)} µs`;
-}
-
+// (formatCmId/formatPercentId/formatUsId dihapus: tidak ada pemakai; pakai tank3dMath.formatCm.)
 export function formatLiterId(v) {
   if (!isFiniteNumber(v)) return FALLBACK;
   return v < 1

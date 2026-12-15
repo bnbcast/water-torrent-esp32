@@ -147,24 +147,7 @@ body::before {
 
 .nav-left { display: flex; align-items: center; gap: 14px; min-width: 0; }
 
-.traffic-lights { display: flex; gap: 8px; flex: none; }
-.tl {
-  width: 12px; height: 12px;
-  border-radius: 50%;
-  box-shadow: inset 0 0 1px rgba(0, 0, 0, 0.18);
-  display: grid;
-  place-items: center;
-  font-size: 9px;
-  font-weight: 800;
-  line-height: 1;
-  color: rgba(0, 0, 0, 0.42);
-}
-.tl.red { background: #ff5f57; }
-.tl.yellow { background: #febc2e; }
-.tl.green { background: #28c840; }
-.navbar:hover .tl.red::after { content: "×"; }
-.navbar:hover .tl.yellow::after { content: "–"; }
-.navbar:hover .tl.green::after { content: "+"; }
+/* (Lampu traffic-light macOS dihapus dari navbar.) */
 
 .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .brand-icon {
@@ -868,7 +851,6 @@ body::before {
 }
 
 @media (max-width: 900px) {
-  .traffic-lights { display: none; }
   .brand-text { display: none; }
   .nav-clock { display: none; }
   .nav-link { padding: 6px 10px; }
@@ -1224,7 +1206,6 @@ body::before {
    never clip or overlap the brand at 1100-1520px (supersedes earlier tiers). */
 @media (max-width: 1520px) {
   .navbar { gap: 12px; padding-inline: 16px; }
-  .traffic-lights { display: none; }
   .nav-links { gap: 2px; }
   .nav-link { padding: 6px 10px; }
   .nav-right { gap: 8px; }
@@ -1277,4 +1258,27 @@ body::before {
 @media (max-width: 640px) {
   .evt-row { grid-template-columns: 58px 48px 58px minmax(0, 1fr); font-size: 11px; gap: 6px; }
   .events-list { max-height: 260px; }
+}
+
+/* Skip link (hanya tampil saat fokus keyboard) + ring fokus pencarian log. */
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 200;
+  transform: translateY(-180%);
+  background: var(--card-bg);
+  border: 1px solid var(--separator);
+  border-radius: 999px;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--label);
+  text-decoration: none;
+  box-shadow: 0 4px 16px var(--hairline-shadow);
+}
+.skip-link:focus-visible { transform: none; }
+.log-search:focus-within {
+  outline: 2px solid var(--system-blue);
+  outline-offset: 2px;
 }

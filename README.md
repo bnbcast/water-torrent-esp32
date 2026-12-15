@@ -184,7 +184,7 @@ Serial monitor juga command shell:
 |---|---|
 | `help` | daftar perintah |
 | `status` | ringkasan WiFi/MQTT/sensor/level |
-| `sensor` / `sensor test` | diagnostik burst terakhir / self-test burst |
+| `sensor` / `sensor test` | picu pengukuran burst baru (publish) / self-test burst |
 | `wifi` / `wifi scan` / `wifi status` | status WiFi / pindai jaringan (STA sesaat terganggu) / status WiFi |
 | `mqtt` / `mqtt status` | status koneksi MQTT (host/port/topik; kredensial tidak pernah ditampilkan) |
 | `power` / `listrik` | tegangan input/baterai (bila divider terpasang) + suhu chip |

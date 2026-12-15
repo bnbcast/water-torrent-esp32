@@ -192,7 +192,7 @@
 .tp-log-wrap .log-controls { flex-wrap: wrap; overflow: visible; }
 @media (min-width: 640px) {
   .tp-log-page { height: 100dvh; overflow: hidden; }
-  .tp-log-wrap .log-viewport { min-height: 0; }
+  .tp-log-wrap .log-viewport { min-height: 0; max-height: none; }
 }
 @media (max-width: 640px) {
   .tp-log-wrap .log-viewport { min-height: 320px; }
