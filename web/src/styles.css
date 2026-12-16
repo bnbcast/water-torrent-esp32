@@ -672,7 +672,9 @@ body::before {
 .sheet-text { color: var(--secondary-label); font-size: 14px; line-height: 1.5; margin: 0 0 16px; }
 .sheet input[type="password"],
 .sheet input[type="number"],
-.sheet input[type="text"] {
+.sheet input[type="text"],
+.cal-card input[type="number"],
+.cal-card input[type="text"] {
   width: 100%;
   box-sizing: border-box;
   padding: 12px 14px;
@@ -687,7 +689,9 @@ body::before {
 }
 .sheet input[type="password"]:focus-visible,
 .sheet input[type="number"]:focus-visible,
-.sheet input[type="text"]:focus-visible { outline: 2px solid var(--system-blue); outline-offset: 1px; }
+.sheet input[type="text"]:focus-visible,
+.cal-card input[type="number"]:focus-visible,
+.cal-card input[type="text"]:focus-visible { outline: 2px solid var(--system-blue); outline-offset: 1px; }
 .sheet-error {
   margin-top: 10px;
   padding: 8px 12px;
@@ -716,6 +720,13 @@ body::before {
 .cap-sheet .sheet-text { margin-bottom: 12px; }
 .cap-sheet h2, .cap-sheet .sheet-icon { text-align: center; }
 .cap-label { display: block; font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--secondary-label); margin-bottom: 7px; text-align: center; }
+.cal-card .cap-label { text-align: left; }
+.cal-card .cap-note { margin: 8px 2px 0; }
+.cal-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 9px 2px; border-top: 1px solid var(--separator); }
+.cal-row .row-label { flex: none; width: 86px; }
+.cal-row input[type="number"] { width: 84px; flex: none; padding: 8px 10px; }
+.cal-row-foot { justify-content: space-between; }
+.cal-row-foot .cap-note { margin: 0; }
 .cap-presets { display: flex; flex-wrap: wrap; justify-content: center; gap: 7px; margin: 12px 0 4px; }
 .cap-preset.selected { background: var(--system-blue); border-color: transparent; color: #fff; }
 .cap-auto-box { background: var(--segment-bg); border-radius: 14px; padding: 12px; margin-top: 12px; }
@@ -826,12 +837,13 @@ body::before {
   .chart-svg { flex: 1; min-height: 0; height: 100%; }
   .log-card { grid-column: span 7; min-height: 0; overflow: hidden; }
   #perangkat { grid-column: span 5; min-height: 0; overflow: hidden; }
+  #kalibrasi { grid-column: 1 / -1; }
   .footer-note { grid-column: 1 / -1; }
 }
 
 @media (min-width: 640px) and (min-height: 620px) {
   .app-shell { height: 100dvh; overflow: hidden; }
-  .main { flex: 1; min-height: 0; padding: 12px 16px 10px; gap: 12px; }
+  .main { flex: 1; min-height: 0; padding: 12px 16px 10px; gap: 12px; overflow-y: auto; }
   .footer-note { display: none; }
   .card { padding: 12px 14px; }
   .hero-grid { gap: 12px; }

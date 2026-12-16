@@ -940,6 +940,32 @@ static float medianOfSorted(const float *sorted, int n) {
   return (n % 2 == 1) ? sorted[n / 2] : 0.5f * (sorted[n / 2 - 1] + sorted[n / 2]);
 }
 
+// Ping mentah TANPA gate kalibrasi, khusus saat burst invalid: membedakan
+// "tidak ada pantulan sama sekali" (no-echo) dari "pantulan datang dari
+// target yang lebih jauh dari dasar toren" (sensor tidak sedang menghadap
+// air). Mengembalikan median jarak mentah, NAN bila semua ping timeout.
+static float probeRawDistanceCm() {
+  float samples[5];
+  int n = 0;
+  for (int i = 0; i < 7 && n < 5; i++) {
+    if (digitalRead(ECHO_PIN) == HIGH) { delay(PING_INTERVAL_MS); continue; }
+    digitalWrite(TRIG_PIN, LOW);
+    delayMicroseconds(2);
+    digitalWrite(TRIG_PIN, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(TRIG_PIN, LOW);
+    unsigned long duration = pulseIn(ECHO_PIN, HIGH, PING_TIMEOUT_US);
+    if (duration > 0) {
+      float d = (float)duration * soundSpeedCmPerUs();
+      if (d >= MIN_DISTANCE_CM && d <= MAX_DISTANCE_CM) samples[n++] = d;
+    }
+    delay(PING_INTERVAL_MS);
+  }
+  if (n == 0) return NAN;
+  sortFloats(samples, n);
+  return medianOfSorted(samples, n);
+}
+
 static Measurement measureBurst() {
   Measurement m;
   diagTotalBursts++;
@@ -1513,11 +1539,44 @@ static void publishLevel() {
        hasStableDistance ? String(stableDistanceCm, 1).c_str() : "-",
        m.valid ? m.spreadCm : NAN, m.quality, m.qualityScore, fresh ? "ya" : "tidak");
 
+  // Klasifikasi pandangan sensor. Burst kandidat valid selalu dalam rentang
+  // toren karena pingOnce sudah tergate; burst invalid di-probe mentah:
+  // target melebihi dasar toren = "di-luar" (bukan air), tanpa pantulan =
+  // "no-echo". Level/tinggi/volume hanya dihitung saat pandangan "air".
+  const char *sensorView = "air";
+  float probeCm = NAN;
+  if (!m.valid) {
+    probeCm = probeRawDistanceCm();
+    if (isnan(probeCm)) {
+      sensorView = (!hasStableDistance && consecutiveInvalidBursts < 3) ? "menunggu" : "no-echo";
+    } else if (probeCm > calPoints[0].distanceCm + GATE_ABOVE_EMPTY_CM) {
+      sensorView = "di-luar";
+    } else {
+      sensorView = "no-echo";
+    }
+  }
+  const bool countingWater = (strcmp(sensorView, "air") == 0);
+  {
+    static const char *lastSensorView = "";
+    if (strcmp(sensorView, lastSensorView) != 0) {
+      if (countingWater) {
+        LOGI("SENS", "Sensor menghadap air — menghitung level.");
+      } else if (strcmp(sensorView, "di-luar") == 0) {
+        LOGW("SENS", "Sensor TIDAK menghadap air: target %.1f cm melebihi dasar toren %.0f cm. Level tidak dihitung.",
+             probeCm, (double)calPoints[0].distanceCm);
+      } else if (strcmp(sensorView, "no-echo") == 0) {
+        LOGW("SENS", "Sensor tidak menerima echo sama sekali. Level tidak dihitung.");
+      }
+      lastSensorView = sensorView;
+    }
+  }
+
   char levelBuf[20] = "null";
   char distBuf[20] = "null";
   char heightBuf[20] = "null";
   char spreadBuf[20] = "null";
   char volBuf[20] = "null";
+  char probeBuf[20] = "null";
   char vinBuf[20] = "null";
   char vbatBuf[20] = "null";
   float levelPct = NAN;
@@ -1525,7 +1584,7 @@ static void publishLevel() {
   const int vbatMv = readVoltageMv(VBAT_SENSE_PIN, VBAT_DIVIDER_RATIO);
   if (vinMv > 0) snprintf(vinBuf, sizeof(vinBuf), "%d", vinMv);
   if (vbatMv > 0) snprintf(vbatBuf, sizeof(vbatBuf), "%d", vbatMv);
-  if (hasStableDistance) {
+  if (hasStableDistance && countingWater) {
     float level = clampPercent(levelPercentForDistance(stableDistanceCm));
     levelPct = level;
     float height = calPoints[0].distanceCm - stableDistanceCm;
@@ -1549,6 +1608,7 @@ static void publishLevel() {
                  : (levelPct < 95.0f)  ? "hampir-penuh"
                                        : "penuh";
   }
+  if (!countingWater) levelState = sensorView;
   const char *sensorHealth =
       (!m.valid && consecutiveInvalidBursts >= 3) ? "no-echo"
       : stale                                      ? "stale"
@@ -1560,6 +1620,7 @@ static void publishLevel() {
   if (m.valid) {
     snprintf(spreadBuf, sizeof(spreadBuf), "%.2f", m.spreadCm);
   }
+  if (!isnan(probeCm)) snprintf(probeBuf, sizeof(probeBuf), "%.1f", probeCm);
 
   // Payload ramping (hemat bandwidth/biaya broker): counter diagnostik lengkap
   // tetap tersedia lewat /api/status dan log serial, tidak di setiap publish.
@@ -1567,7 +1628,7 @@ static void publishLevel() {
   snprintf(payload, sizeof(payload),
            "{\"device\":\"%s\",\"firmwareVersion\":\"%s\",\"env\":\"%s\","
            "\"valid\":%s,\"stale\":%s,\"quality\":\"%s\",\"qualityScore\":%d,"
-           "\"levelPercent\":%s,\"levelState\":\"%s\",\"sensorHealth\":\"%s\","
+           "\"levelPercent\":%s,\"levelState\":\"%s\",\"sensorHealth\":\"%s\",\"sensorView\":\"%s\",\"probeCm\":%s,"
            "\"distanceCm\":%s,"
            "\"waterHeightCm\":%s,\"spreadCm\":%s,\"volumeLiter\":%s,\"tankCapacityLiters\":%.3f,"
            "\"validSamples\":%d,\"totalSamples\":%d,"
@@ -1580,7 +1641,7 @@ static void publishLevel() {
            DEVICE_ID, FIRMWARE_VERSION, APP_ENV,
            currentValid ? "true" : "false", stale ? "true" : "false",
            m.quality, m.qualityScore,
-           levelBuf, levelState, sensorHealth,
+           levelBuf, levelState, sensorHealth, sensorView, probeBuf,
            distBuf, heightBuf, spreadBuf, volBuf,
            (double)cfg.tankCapacityLiters,
            m.validSamples, m.totalSamples,

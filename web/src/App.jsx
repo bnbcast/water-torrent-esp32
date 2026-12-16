@@ -77,6 +77,8 @@ function parsePayload(text) {
       levelState: typeof data.levelState === 'string' ? data.levelState : null,
       sensorHealth:
         typeof data.sensorHealth === 'string' ? data.sensorHealth : null,
+      sensorView: typeof data.sensorView === 'string' ? data.sensorView : null,
+      probeCm: num(data.probeCm),
       tankCapacityLiters:
         num(data.tankCapacityLiters),
       vinMv: num(data.vinMv),
@@ -115,6 +117,8 @@ function parsePayload(text) {
           firmwareVersion: null,
           levelState: null,
           sensorHealth: null,
+          sensorView: null,
+          probeCm: null,
           tankCapacityLiters: null,
           vinMv: null,
           vbatMv: null,
@@ -490,10 +494,7 @@ export default function App() {
   const [otaError, setOtaError] = useState('');
   const [latestRelease, setLatestRelease] = useState(null);
   const [popup, setPopup] = useState(null);  // {tone:'info'|'warn', title, message}
-  const [editingCapacity, setEditingCapacity] = useState(false);
   const [capDraft, setCapDraft] = useState('');
-  const [diameterDraft, setDiameterDraft] = useState('');
-  const [bucketDraft, setBucketDraft] = useState('20');
   const [emptyCmDraft, setEmptyCmDraft] = useState('');
   const [fullCmDraft, setFullCmDraft] = useState('');
   const [otaProgressOpen, setOtaProgressOpen] = useState(false);
@@ -1069,13 +1070,22 @@ export default function App() {
 
   const deviceOffline = !usbConnected && (connection !== 'connected' || deviceStatus === 'offline');
   const status = levelStatus(reading?.levelPercent ?? null);
-  const displayStatus = reading?.stale
-    ? { label: 'Data basi — sensor bermasalah', tone: 'red' }
-    : reading && reading.valid === false
-      ? { label: 'Sensor belum dapat echo', tone: 'red' }
-      : deviceOffline
-        ? { label: 'Perangkat offline', tone: 'red' }
-        : status;
+  const sensorOutside = reading?.sensorView === 'di-luar';
+  const sensorBlind = reading?.sensorView === 'no-echo';
+  const displayStatus = sensorOutside
+    ? {
+        label: `Sensor di luar toren — target ${reading.probeCm != null ? `${reading.probeCm} cm` : 'melebihi dasar toren'}, level tidak dihitung`,
+        tone: 'red',
+      }
+    : sensorBlind
+      ? { label: 'Sensor tidak menerima echo — level tidak dihitung', tone: 'red' }
+      : reading?.stale
+        ? { label: 'Data basi — sensor bermasalah', tone: 'red' }
+        : reading && reading.valid === false
+          ? { label: 'Sensor belum dapat echo', tone: 'red' }
+          : deviceOffline
+            ? { label: 'Perangkat offline', tone: 'red' }
+            : status;
   const formatVolume = (v) =>
     v == null ? '— L' : v < 1 ? `${Math.round(v * 1000)} ml` : `${v.toFixed(v < 10 ? 1 : 0)} L`;
   const effectiveCapacity = localCapacity || reading?.tankCapacityLiters || 0;
@@ -1143,23 +1153,7 @@ export default function App() {
   };
   const openCapacityEditor = () => {
     setCapDraft(effectiveCapacity ? String(Math.round(effectiveCapacity)) : '');
-    setDiameterDraft('');
-    setEditingCapacity(true);
-  };
-
-  const autoFromDiameter = () => {
-    const d = Number(diameterDraft);
-    const span = (reading?.sensorEmptyCm ?? 120) - (reading?.sensorFullCm ?? 20);
-    if (!Number.isFinite(d) || d < 30 || d > 300 || span <= 2) {
-      setPopup({
-        tone: 'warn',
-        title: 'Diameter tidak valid',
-        message: 'Isi diameter toren 30–300 cm. Bila ragu, ukur kelilingnya dengan tali lalu bagi 3,14.',
-      });
-      return;
-    }
-    const liters = Math.PI * (d / 2) * (d / 2) * span / 1000;
-    setCapDraft(String(Math.round(liters)));
+    document.getElementById('kalibrasi')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
   // Titik kalibrasi level dari meteran: firmware menerima `cal empty <cm>` /
@@ -1186,7 +1180,6 @@ export default function App() {
   };
 
   const commitCapacity = (raw) => {
-    setEditingCapacity(false);
     const text = String(raw).trim();
     if (text === '') {
       if (localCapacity) {
@@ -1725,6 +1718,119 @@ export default function App() {
           </div>
         </section>
 
+        <section id="kalibrasi" className="card grouped cal-card" aria-label="Kalibrasi toren">
+          <div className="events-head">
+            <h2>Kalibrasi</h2>
+          </div>
+          <p className="cap-note">
+            Jarak diukur dari muka sensor ke permukaan air. Tangkap <b>kosong</b> saat toren
+            benar-benar kosong, <b>penuh</b> saat air mencapai garis penuh. Tinggi air = jarak
+            kosong − jarak sekarang; persen dan volume mengikuti kedua titik ini.
+          </p>
+
+          <div className="cal-row">
+            <span className="row-label">Kosong</span>
+            <span className="row-value">{reading?.sensorEmptyCm ?? 120} cm</span>
+            <button
+              type="button"
+              className="pill-btn"
+              disabled={reading?.distanceCm == null || !reading?.valid}
+              onClick={() => deviceCommand('Tangkap titik kosong', 'cal empty')}
+            >
+              Tangkap
+            </button>
+            <input
+              type="number"
+              min="5"
+              max="400"
+              value={emptyCmDraft}
+              onChange={(e) => setEmptyCmDraft(e.target.value)}
+              placeholder="cm"
+              aria-label="Jarak kosong manual dalam sentimeter"
+            />
+            <button type="button" className="pill-btn" onClick={() => sendCalNumeric('empty')}>
+              Kirim
+            </button>
+          </div>
+
+          <div className="cal-row">
+            <span className="row-label">Penuh</span>
+            <span className="row-value">{reading?.sensorFullCm ?? 20} cm</span>
+            <button
+              type="button"
+              className="pill-btn"
+              disabled={reading?.distanceCm == null || !reading?.valid}
+              onClick={() => deviceCommand('Tangkap titik penuh', 'cal full')}
+            >
+              Tangkap
+            </button>
+            <input
+              type="number"
+              min="2"
+              max="395"
+              value={fullCmDraft}
+              onChange={(e) => setFullCmDraft(e.target.value)}
+              placeholder="cm"
+              aria-label="Jarak penuh manual dalam sentimeter"
+            />
+            <button type="button" className="pill-btn" onClick={() => sendCalNumeric('full')}>
+              Kirim
+            </button>
+          </div>
+
+          <div className="cal-row">
+            <span className="row-label">Kapasitas</span>
+            <input
+              id="cap-input"
+              type="number"
+              min="0.25"
+              step="0.25"
+              value={capDraft}
+              onChange={(e) => setCapDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') commitCapacity(capDraft);
+              }}
+              placeholder="liter"
+              aria-label="Kapasitas toren (liter)"
+            />
+            <button type="button" className="pill-btn" onClick={() => commitCapacity(capDraft)}>
+              Simpan
+            </button>
+          </div>
+
+          <div className="cal-row cal-row-foot">
+            <span className="cap-note">
+              Jarak sekarang: <b>{reading?.distanceCm != null ? `${reading.distanceCm} cm` : '—'}</b> ·
+              volume sekarang{' '}
+              <b>{effectiveVolume != null ? formatVolume(effectiveVolume) : 'belum diketahui'}</b>
+              {effectiveCapacity > 0 ? ` (kapasitas ${formatVolume(effectiveCapacity)})` : ''}
+            </span>
+            <button
+              type="button"
+              className="pill-btn"
+              onClick={() => deviceCommand('Reset titik kalibrasi', 'cal reset')}
+            >
+              Reset titik
+            </button>
+            <button
+              type="button"
+              className="pill-btn"
+              onClick={() => {
+                setLocalCapacity(0);
+                lsSet('toren-capacity', '0');
+                setCapDraft('');
+                setPopup({
+                  tone: 'info',
+                  title: 'Kapasitas lokal direset',
+                  message: 'Estimasi volume dari browser dimatikan. Kapasitas dari perangkat akan dipakai bila ada.',
+                });
+              }}
+            >
+              Reset kapasitas lokal
+            </button>
+          </div>
+        </section>
+
         {otaOpen && (
           <div className="sheet-backdrop" onClick={() => setOtaOpen(false)}>
             <div
@@ -1872,201 +1978,6 @@ export default function App() {
               <div className="sheet-actions">
                 <button type="button" className="pill-btn sheet-primary" onClick={() => setOtaProgressOpen(false)}>
                   {otaStatus === 'berlangsung' ? 'Tutup (tetap berjalan)' : 'Tutup'}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {editingCapacity && (
-          <div className="sheet-backdrop" onClick={() => setEditingCapacity(false)}>
-            <div
-              className="sheet cap-sheet"
-              role="dialog"
-              aria-modal="true"
-              aria-label="Atur kapasitas toren"
-              onClick={(e) => e.stopPropagation()}
-            >
-              <div className="sheet-icon">{Icons.droplet}</div>
-              <h2>Kapasitas Toren</h2>
-              <p className="sheet-text">
-                Volume sekarang:{' '}
-                <b>{effectiveVolume != null ? formatVolume(effectiveVolume) : 'belum diketahui'}</b>
-                {effectiveCapacity > 0 ? ` (kapasitas ${formatVolume(effectiveCapacity)})` : ''}
-                <br />
-                Atur titik kalibrasi level, pilih preset, hitung dari diameter, atau kalibrasi tuang bertingkat — bisa dikoreksi kapan saja.
-              </p>
-
-              <label className="cap-label" htmlFor="cap-input">Kapasitas (liter)</label>
-              <input
-                id="cap-input"
-                type="number"
-                min="0.25"
-                step="0.25"
-                value={capDraft}
-                onChange={(e) => setCapDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') commitCapacity(capDraft);
-                }}
-                placeholder="cth 1000"
-                autoFocus
-              />
-              <div className="cap-presets" role="group" aria-label="Preset kapasitas toren umum">
-                {[0.25, 500, 750, 1000, 1250, 1500, 2000, 3000, 4000].map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    className={`pill-btn small cap-preset${Number(capDraft) === p ? ' selected' : ''}`}
-                    onClick={() => setCapDraft(String(p))}
-                  >
-                    {p < 1 ? '250 ml' : `${p} L`}
-                  </button>
-                ))}
-              </div>
-
-              <div className="cap-auto-box">
-                <div className="cap-auto-title">Titik kalibrasi level — tinggi &amp; persen air</div>
-                <p className="cap-note">
-                  Titik sekarang: kosong <b>{reading?.sensorEmptyCm ?? 120} cm</b> · penuh{' '}
-                  <b>{reading?.sensorFullCm ?? 20} cm</b> · jarak sensor sekarang{' '}
-                  <b>{reading?.distanceCm != null ? `${reading.distanceCm} cm` : '—'}</b>. Tinggi air =
-                  jarak kosong − jarak sekarang; persen dan volume mengikuti titik ini.
-                </p>
-                <div className="cap-auto-row">
-                  <button
-                    type="button"
-                    className="pill-btn"
-                    disabled={reading?.distanceCm == null || !reading?.valid}
-                    onClick={() => deviceCommand('Tangkap titik kosong', 'cal empty')}
-                  >
-                    1 · Tangkap kosong
-                  </button>
-                  <button
-                    type="button"
-                    className="pill-btn"
-                    disabled={reading?.distanceCm == null || !reading?.valid}
-                    onClick={() => deviceCommand('Tangkap titik penuh', 'cal full')}
-                  >
-                    2 · Tangkap penuh
-                  </button>
-                </div>
-                <p className="cap-note">
-                  Otomatis: kuras toren sampai kosong → tombol 1; isi sampai penuh → tombol 2.
-                  Atau isi angka meteran langsung (tanpa perlu kuras/isi toren):
-                </p>
-                <div className="cap-auto-row">
-                  <input
-                    type="number"
-                    min="5"
-                    max="400"
-                    value={emptyCmDraft}
-                    onChange={(e) => setEmptyCmDraft(e.target.value)}
-                    placeholder="Kosong cm"
-                    aria-label="Jarak kosong dalam sentimeter"
-                  />
-                  <button type="button" className="pill-btn" onClick={() => sendCalNumeric('empty')}>
-                    Kirim
-                  </button>
-                  <input
-                    type="number"
-                    min="2"
-                    max="395"
-                    value={fullCmDraft}
-                    onChange={(e) => setFullCmDraft(e.target.value)}
-                    placeholder="Penuh cm"
-                    aria-label="Jarak penuh dalam sentimeter"
-                  />
-                  <button type="button" className="pill-btn" onClick={() => sendCalNumeric('full')}>
-                    Kirim
-                  </button>
-                </div>
-                <div className="cap-auto-row">
-                  <button
-                    type="button"
-                    className="pill-btn"
-                    onClick={() => deviceCommand('Reset titik kalibrasi', 'cal reset')}
-                  >
-                    Reset titik ke default
-                  </button>
-                </div>
-              </div>
-
-              <div className="cap-auto-box">
-                <div className="cap-auto-title">Hitung otomatis dari diameter</div>
-                <div className="cap-auto-row">
-                  <input
-                    type="number"
-                    min="30"
-                    max="300"
-                    value={diameterDraft}
-                    onChange={(e) => setDiameterDraft(e.target.value)}
-                    placeholder="Diameter cm (cth 90)"
-                    aria-label="Diameter toren dalam sentimeter"
-                  />
-                  <button type="button" className="pill-btn" onClick={autoFromDiameter}>
-                    Auto
-                  </button>
-                </div>
-                <p className="cap-note">
-                  π·r²·rentang kalibrasi ({reading?.sensorEmptyCm ?? 120}−{reading?.sensorFullCm ?? 20} cm).
-                  Estimasi silinder; bentuk toren asli agak mengerucut (±10%).
-                </p>
-              </div>
-
-              <div className="cap-auto-box">
-                <div className="cap-auto-title">Paling akurat: kalibrasi tuang bertingkat</div>
-                <p className="cap-note">
-                  Tuang air per ember, alat mencatat jarak↔liter sendiri. Tanpa perlu tahu kapasitas/diameter.
-                  Progresnya terlihat di panel Log Serial.
-                </p>
-                <div className="cap-auto-row">
-                  <input
-                    type="number"
-                    min="1"
-                    max="200"
-                    value={bucketDraft}
-                    onChange={(e) => setBucketDraft(e.target.value)}
-                    placeholder="Liter per ember"
-                    aria-label="Liter per ember untuk kalibrasi tuang"
-                  />
-                  <button
-                    type="button"
-                    className="pill-btn"
-                    onClick={() => deviceCommand('Kalibrasi tuang mulai', `volcal start ${Number(bucketDraft) || 20}`)}
-                  >
-                    Mulai
-                  </button>
-                  <button type="button" className="pill-btn" onClick={() => deviceCommand('Catat titik tuang', 'volcal add')}>
-                    +1 Ember
-                  </button>
-                  <button type="button" className="pill-btn" onClick={() => deviceCommand('Selesai kalibrasi tuang', 'volcal done full')}>
-                    Selesai
-                  </button>
-                </div>
-              </div>
-
-              <div className="sheet-actions">
-                <button
-                  type="button"
-                  className="pill-btn"
-                  onClick={() => {
-                    setLocalCapacity(0);
-                    lsSet('toren-capacity', '0');
-                    setEditingCapacity(false);
-                    setPopup({
-                      tone: 'info',
-                      title: 'Kapasitas lokal direset',
-                      message: 'Estimasi volume dari browser dimatikan. Kapasitas dari perangkat akan dipakai bila ada.',
-                    });
-                  }}
-                >
-                  Reset lokal
-                </button>
-                <button type="button" className="pill-btn" onClick={() => setEditingCapacity(false)}>
-                  Batal
-                </button>
-                <button type="button" className="pill-btn sheet-primary" onClick={() => commitCapacity(capDraft)}>
-                  Simpan
                 </button>
               </div>
             </div>
