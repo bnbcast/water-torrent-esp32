@@ -29,6 +29,7 @@
 //   GND  -> GND
 
 #include <Arduino.h>
+#include <Wire.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <PubSubClient.h>
@@ -193,6 +194,8 @@ static const float ABOVE_FULL_MARGIN_CM = 5.0f;    // margin default untuk toren
 static const int TRIG_PIN = 13;
 static const int ECHO_PIN = 14;
 static const int LED_PIN = 2;
+static const int LCD_SDA_PIN = 21;  // I2C SDA standar ESP32 (opsional: LCD 16x2 PCF8574 0x27/0x3F)
+static const int LCD_SCL_PIN = 22;  // I2C SCL standar ESP32
 static const unsigned long PUBLISH_INTERVAL_MS = 2000;
 static const unsigned long PING_TIMEOUT_US = 25000;  // ~4.3 m
 static const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
@@ -432,6 +435,164 @@ static void handleLogsApi() {
 }
 
 static bool gLogRoutesRegistered = false;
+
+// ============================================================================
+// LCD 16x2 I2C Opsional (PCF8574 @ 0x27 atau 0x3F, SDA=GPIO21, SCL=GPIO22)
+// Auto-detect saat boot: bila LCD tidak terpasang, semua fungsi jadi no-op
+// aman tanpa memperlambat loop. Mendukung progress bar 10 blok x 5 tingkat
+// (bar0..bar5) sama seperti sketch LiquidCrystal_I2C.
+// ============================================================================
+static uint8_t gLcdAddr = 0;  // 0 = LCD tidak terpasang
+static const uint8_t LCD_RS = 0x01;
+static const uint8_t LCD_EN = 0x04;
+static const uint8_t LCD_BL = 0x08;
+
+static void lcdRawWrite(uint8_t val) {
+  Wire.beginTransmission(gLcdAddr);
+  Wire.write(val | LCD_BL);
+  Wire.endTransmission();
+}
+
+static void lcdWrite4(uint8_t nibble, bool isData) {
+  uint8_t base = (nibble & 0xF0) | LCD_BL | (isData ? LCD_RS : 0);
+  lcdRawWrite(base | LCD_EN);
+  delayMicroseconds(2);
+  lcdRawWrite(base & (uint8_t)~LCD_EN);
+  delayMicroseconds(45);
+}
+
+static void lcdSend(uint8_t value, bool isData) {
+  lcdWrite4(value & 0xF0, isData);
+  lcdWrite4((uint8_t)(value << 4) & 0xF0, isData);
+}
+
+static void lcdCmd(uint8_t cmd) { lcdSend(cmd, false); }
+static void lcdData(uint8_t ch) { lcdSend(ch, true); }
+
+static void lcdSetCursor(uint8_t col, uint8_t row) {
+  lcdCmd((uint8_t)(0x80 | (col + (row == 0 ? 0x00 : 0x40))));
+}
+
+static void lcdPrintLine(uint8_t row, const char *text) {
+  if (gLcdAddr == 0) return;
+  lcdSetCursor(0, row);
+  int i = 0;
+  for (; i < 16 && text && text[i] != '\0'; i++) {
+    lcdData((uint8_t)text[i]);
+  }
+  for (; i < 16; i++) lcdData(' ');
+}
+
+static void lcdCreateChar(uint8_t slot, const uint8_t bitmap[8]) {
+  lcdCmd((uint8_t)(0x40 | ((slot & 0x07) << 3)));
+  for (int i = 0; i < 8; i++) lcdData(bitmap[i]);
+}
+
+static void lcdInit() {
+  Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
+  Wire.setClock(100000);
+  static const uint8_t kAddrs[] = {0x27, 0x3F};
+  for (uint8_t addr : kAddrs) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      gLcdAddr = addr;
+      break;
+    }
+  }
+  if (gLcdAddr == 0) {
+    LOGI("LCD", "LCD 16x2 I2C tidak terdeteksi di 0x27/0x3F (berjalan tanpa LCD).");
+    return;
+  }
+
+  delay(50);
+  lcdWrite4(0x30, false); delay(5);
+  lcdWrite4(0x30, false); delay(5);
+  lcdWrite4(0x30, false); delayMicroseconds(150);
+  lcdWrite4(0x20, false);  // mode 4-bit
+  lcdCmd(0x28);            // 2 baris, font 5x8
+  lcdCmd(0x0C);            // display ON, cursor OFF
+  lcdCmd(0x06);            // entry mode geser kanan
+  lcdCmd(0x01);            // clear
+  delay(2);
+
+  // Karakter custom bar0..bar5 (0%, 20%, 40%, 60%, 80%, 100%)
+  static const uint8_t kBars[6][8] = {
+      {0, 0, 0, 0, 0, 0, 0, 0},
+      {16, 16, 16, 16, 16, 16, 16, 16},
+      {24, 24, 24, 24, 24, 24, 24, 24},
+      {28, 28, 28, 28, 28, 28, 28, 28},
+      {30, 30, 30, 30, 30, 30, 30, 30},
+      {31, 31, 31, 31, 31, 31, 31, 31},
+  };
+  for (uint8_t i = 0; i < 6; i++) lcdCreateChar(i, kBars[i]);
+
+  lcdPrintLine(0, "Water Level");
+  lcdPrintLine(1, "Menghubungkan...");
+  LOGI("LCD", "LCD 16x2 I2C aktif di alamat 0x%02X (SDA=%d SCL=%d).", gLcdAddr, LCD_SDA_PIN, LCD_SCL_PIN);
+}
+
+static void lcdShowWaterLevel(bool countingWater, const char *sensorView, float levelPct,
+                              float filledLiters, float measuredCm, const char *flowState) {
+  if (gLcdAddr == 0) return;
+
+  if (!countingWater) {
+    char row0[17];
+    char row1[17];
+    if (strcmp(sensorView, "tembok") == 0) {
+      snprintf(row0, sizeof(row0), "Target: Tembok");
+      snprintf(row1, sizeof(row1), "Jarak: %.1f cm", (double)measuredCm);
+    } else if (strcmp(sensorView, "langit") == 0) {
+      snprintf(row0, sizeof(row0), "Target: Langit");
+      snprintf(row1, sizeof(row1), ">400cm Terbuka");
+    } else if (strcmp(sensorView, "objek-dekat") == 0) {
+      snprintf(row0, sizeof(row0), "Halangan Dekat");
+      if (!isnan(measuredCm)) snprintf(row1, sizeof(row1), "Jarak: %.1f cm", (double)measuredCm);
+      else snprintf(row1, sizeof(row1), "Terlalu dekat!");
+    } else if (strcmp(sensorView, "kabel-error") == 0) {
+      snprintf(row0, sizeof(row0), "Sensor Error!");
+      snprintf(row1, sizeof(row1), "Cek kabel HC04");
+    } else {
+      snprintf(row0, sizeof(row0), "Objek / Gerak");
+      if (!isnan(measuredCm)) snprintf(row1, sizeof(row1), "Jarak: %.1f cm", (double)measuredCm);
+      else snprintf(row1, sizeof(row1), "Menstabilkan...");
+    }
+    lcdPrintLine(0, row0);
+    lcdPrintLine(1, row1);
+    return;
+  }
+
+  // Baris 0: judul + volume terisi + tanda naik/turun
+  char volTxt[10] = "";
+  if (!isnan(filledLiters)) {
+    if (filledLiters < 1.0f) snprintf(volTxt, sizeof(volTxt), "%dml", (int)(filledLiters * 1000.0f + 0.5f));
+    else if (filledLiters < 10.0f) snprintf(volTxt, sizeof(volTxt), "%.1fL", (double)filledLiters);
+    else snprintf(volTxt, sizeof(volTxt), "%.0fL", (double)filledLiters);
+  }
+  const char *flowTag = (strcmp(flowState, "mengisi") == 0)    ? " ISI"
+                        : (strcmp(flowState, "berkurang") == 0) ? " TRN"
+                                                                : "";
+  char row0[17];
+  if (volTxt[0] != '\0') snprintf(row0, sizeof(row0), "Air %-7s%s", volTxt, flowTag);
+  else snprintf(row0, sizeof(row0), "Water Level%s", flowTag);
+  lcdPrintLine(0, row0);
+
+  // Baris 1: "100% " (5 karakter) + 10 blok progress bar x 5 sub-kolom (bar0..bar5)
+  float clampedPct = isnan(levelPct) ? 0.0f : (levelPct < 0.0f ? 0.0f : (levelPct > 100.0f ? 100.0f : levelPct));
+  int pct = (int)(clampedPct + 0.5f);
+  char pctStr[6];
+  snprintf(pctStr, sizeof(pctStr), "%3d%% ", pct);
+  lcdSetCursor(0, 1);
+  for (int i = 0; i < 5; i++) lcdData((uint8_t)pctStr[i]);
+
+  int filledSub = (pct * 50 + 50) / 100;  // 0..50
+  for (int i = 0; i < 10; i++) {
+    int barLevel = filledSub - (i * 5);
+    if (barLevel >= 5) lcdData(5);
+    else if (barLevel > 0) lcdData((uint8_t)barLevel);
+    else lcdData(0);
+  }
+  lcdData(' ');
+}
 static bool gWebServerActive = false;  // server.begin() sudah dipanggil (mode STA normal)
 static void handleApiStatus();
 static void handleOtaCheckApi();
@@ -771,6 +932,8 @@ static void startHotspotSetup() {
   LOGW("PORTAL", "2) Buka http://192.168.4.1 lalu isi WiFi + GitHub OTA (MQTT terkunci dari firmware, tampil read-only), tekan Simpan.");
   LOGW("PORTAL", "Log serial juga bisa dilihat di http://192.168.4.1/logs");
   LOGI("PORTAL", "ESP32 menunggu di mode setup sampai formulir disimpan...");
+  lcdPrintLine(0, "Setup WiFi AP:");
+  lcdPrintLine(1, "192.168.4.1");
 
   while (true) {
     dnsServer.processNextRequest();
@@ -1826,8 +1989,12 @@ static bool downloadAndApplyUpdate(const String &url, int expectedSize) {
     written += (size_t)r;
     esp_task_wdt_reset();
     if (written >= nextLogAt || written == target) {
-      LOGI("OTA", "Progres %u%% (%u/%d byte)", (unsigned)((written * 100) / target),
-           (unsigned)written, expectedSize);
+      unsigned otaPct = (unsigned)((written * 100) / target);
+      LOGI("OTA", "Progres %u%% (%u/%d byte)", otaPct, (unsigned)written, expectedSize);
+      char lcdOta[17];
+      snprintf(lcdOta, sizeof(lcdOta), "Progres %u%%", otaPct);
+      lcdPrintLine(0, "Update OTA...");
+      lcdPrintLine(1, lcdOta);
       nextLogAt += 256 * 1024;
     }
   }
@@ -2159,6 +2326,9 @@ static void publishLevel() {
   }
 
   const char *flowStateStr = countingWater ? flowStateToString(gFlowState) : "stabil";
+  lcdShowWaterLevel(countingWater, sensorView, levelPct,
+                    (hasStableDistance && countingWater) ? computeFilledLitersForDistance(stableDistanceCm, effCapLiters) : NAN,
+                    m.valid ? m.candidateDistanceCm : NAN, flowStateStr);
   const char *levelState = "tidak-ada-data";
   if (hasStableDistance && countingWater) {
     levelState = (levelPct <= 0.5f)    ? "kosong"
@@ -2855,6 +3025,7 @@ void setup() {
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(TRIG_PIN, LOW);
   digitalWrite(LED_PIN, LOW);
+  lcdInit();
 
   analogReadResolution(12);
   if (VIN_SENSE_PIN >= 0) {
