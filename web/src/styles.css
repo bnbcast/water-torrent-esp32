@@ -823,27 +823,25 @@ body::before {
   margin: 0;
 }
 
-/* ---------- Fit-to-viewport bento: whole dashboard on one screen, no page scroll ---------- */
+/* ---------- Flexible bento: 12-col spans, cards sized by content, page scrolls ---------- */
 @media (min-width: 640px) {
   .main {
     display: grid;
     grid-template-columns: repeat(12, minmax(0, 1fr));
-    grid-template-rows: auto minmax(0, 0.9fr) minmax(0, 1.12fr) auto;
-    align-items: stretch;
+    align-items: start;
   }
-  .hero-grid { grid-column: 1 / -1; min-height: 0; }
-  .stats-section { grid-column: span 5; min-height: 0; overflow: hidden; }
-  .chart-card { grid-column: span 7; min-height: 0; overflow: hidden; }
-  .chart-svg { flex: 1; min-height: 0; height: 100%; }
-  .log-card { grid-column: span 7; min-height: 0; overflow: hidden; }
-  #perangkat { grid-column: span 5; min-height: 0; overflow: hidden; }
+  .hero-grid { grid-column: 1 / -1; }
+  .stats-section { grid-column: span 5; }
+  .chart-card { grid-column: span 7; }
+  .log-card { grid-column: span 7; }
+  #perangkat { grid-column: span 5; }
   #kalibrasi { grid-column: 1 / -1; }
   .footer-note { grid-column: 1 / -1; }
 }
 
 @media (min-width: 640px) and (min-height: 620px) {
-  .app-shell { height: 100dvh; overflow: hidden; }
-  .main { flex: 1; min-height: 0; padding: 12px 16px 10px; gap: 12px; overflow-y: auto; }
+  .app-shell { min-height: 100dvh; }
+  .main { padding: 12px 16px 10px; gap: 12px; }
   .footer-note { display: none; }
   .card { padding: 12px 14px; }
   .hero-grid { gap: 12px; }

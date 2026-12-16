@@ -546,7 +546,9 @@ export default function App() {
     // receivedAt dan jangan tambahkan titik historis baru (anti-flatline palsu).
     if (r.valid !== false && !r.stale) {
       setReceivedAt(now);
-      if (r.levelPercent != null) {
+      // Bacaan di atas titik penuh (objek asing di depan sensor dsb.) tidak
+      // masuk riwayat: persennya ter-clamp 100% dan akan mengotori grafik.
+      if (r.levelPercent != null && r.sensorView !== 'di-atas-penuh') {
         setHistory((prev) => [...prev.slice(-599), { t: now.getTime(), level: r.levelPercent }]);
       }
     }
@@ -1072,6 +1074,7 @@ export default function App() {
   const status = levelStatus(reading?.levelPercent ?? null);
   const sensorOutside = reading?.sensorView === 'di-luar';
   const sensorBlind = reading?.sensorView === 'no-echo';
+  const sensorAboveFull = reading?.sensorView === 'di-atas-penuh';
   const displayStatus = sensorOutside
     ? {
         label: `Sensor di luar toren — target ${reading.probeCm != null ? `${reading.probeCm} cm` : 'melebihi dasar toren'}, level tidak dihitung`,
@@ -1079,7 +1082,9 @@ export default function App() {
       }
     : sensorBlind
       ? { label: 'Sensor tidak menerima echo — level tidak dihitung', tone: 'red' }
-      : reading?.stale
+      : sensorAboveFull
+        ? { label: 'Di atas titik penuh — periksa posisi sensor', tone: 'orange' }
+        : reading?.stale
         ? { label: 'Data basi — sensor bermasalah', tone: 'red' }
         : reading && reading.valid === false
           ? { label: 'Sensor belum dapat echo', tone: 'red' }
@@ -1749,7 +1754,7 @@ export default function App() {
               aria-label="Jarak kosong manual dalam sentimeter"
             />
             <button type="button" className="pill-btn" onClick={() => sendCalNumeric('empty')}>
-              Kirim
+              Set
             </button>
           </div>
 
@@ -1774,7 +1779,7 @@ export default function App() {
               aria-label="Jarak penuh manual dalam sentimeter"
             />
             <button type="button" className="pill-btn" onClick={() => sendCalNumeric('full')}>
-              Kirim
+              Set
             </button>
           </div>
 

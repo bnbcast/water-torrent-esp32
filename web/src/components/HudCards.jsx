@@ -58,11 +58,13 @@ export default function HudCards({
           ? 'Dalam jangkauan'
           : 'Tanpa data';
 
-  // Water height within the calibration span (clamped at both ends).
-  const waterHeightCm =
-    hasDist && span > 0 ? clampNum(emptyCm - distCm, 0, span) : null;
-  const outOfCalibration =
-    hasDist && span > 0 && (distCm > emptyCm || distCm < fullCm);
+  // Water height = empty distance − current distance. Deliberately NOT
+  // clamped to the calibration span: a surface above the full point reports
+  // its real height (flagged below) instead of freezing at span cm.
+  const waterHeightCm = hasDist ? Math.max(emptyCm - distCm, 0) : null;
+  const aboveFull = hasDist && distCm < fullCm;
+  const belowEmpty = hasDist && distCm > emptyCm;
+  const outOfCalibration = aboveFull || belowEmpty;
 
   // Level %: prefer the explicit reading, otherwise derive it from distance.
   const levelFraction = levelFractionFromDistance(distCm, emptyCm, fullCm);
@@ -101,7 +103,9 @@ export default function HudCards({
           {waterHeightCm != null ? formatCm(waterHeightCm) : '—'}
         </span>
         {outOfCalibration && (
-          <span className="tp-card-note">Di luar rentang kalibrasi</span>
+          <span className="tp-card-note tp-warn">
+            {aboveFull ? 'Di atas titik penuh' : 'Di bawah titik kosong'}
+          </span>
         )}
       </div>
 

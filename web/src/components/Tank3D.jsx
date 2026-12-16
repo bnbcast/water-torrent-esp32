@@ -299,7 +299,8 @@ function buildTankScene({ heightCm, radiusCm, emptyCm, fullCm }) {
     const inner = [dx * (r + 0.4), y, dz * (r + 0.4)];
     const outer = outerAt(y, len);
     tickPts.push(...inner, ...outer);
-    if (prevOuter) tickPts.push(...prevOuter, ...outer);
+    // No vertical connector between ticks: it renders as a stray line
+    // through the transparent shell when the camera orbits.
     prevOuter = outer;
     if (y >= H) break;
   }
@@ -476,7 +477,9 @@ export default function Tank3D({
 
   const { emptyCm, fullCm, span } = resolveCalibration(sensorEmptyCm, sensorFullCm);
   const tankHeightCm = finitePositive(heightCm, emptyCm);
-  const tankRadiusCm = finitePositive(diameterCm, span * 0.76) / 2;
+  // Fallback diameter from span, but never needle-thin when the span is
+  // small (e.g. a fresh/wrong calibration): keep height:diameter sane.
+  const tankRadiusCm = finitePositive(diameterCm, Math.max(span * 0.76, emptyCm * 0.55)) / 2;
   const dimsKey = `${tankHeightCm}|${tankRadiusCm}|${emptyCm}|${fullCm}`;
 
   // --- Renderer/scene lifecycle (create once, dispose fully on unmount) ---

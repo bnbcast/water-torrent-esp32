@@ -188,6 +188,7 @@ static const int MIN_VALID_SAMPLES = 5;         // kurang dari ini burst diangga
 static const float MIN_DISTANCE_CM = 2.0f;      // batas fisik HC-SR04
 static const float MAX_DISTANCE_CM = 400.0f;    // batas fisik HC-SR04
 static const float GATE_ABOVE_EMPTY_CM = 15.0f; // echo lebih jauh dari titik kosong = outlier
+static const float ABOVE_FULL_MARGIN_CM = 5.0f; // jarak stabil < titik penuh - ini = di atas titik penuh
 
 static const int TRIG_PIN = 13;
 static const int ECHO_PIN = 14;
@@ -1554,12 +1555,22 @@ static void publishLevel() {
     } else {
       sensorView = "no-echo";
     }
+  } else if (hasStableDistance &&
+             stableDistanceCm < calPoints[calPointCount - 1].distanceCm - ABOVE_FULL_MARGIN_CM) {
+    // Target jauh lebih dekat dari garis penuh: permukaan di atas titik
+    // penuh (toren luber) atau ada objek asing di depan sensor (gelas,
+    // tangan, dinding dekat). Tetap diukur, tetapi ditandai jujur —
+    // bukan diam-diam ditampilkan sebagai 100% penuh.
+    sensorView = "di-atas-penuh";
   }
-  const bool countingWater = (strcmp(sensorView, "air") == 0);
+  const bool countingWater = (strcmp(sensorView, "air") == 0 || strcmp(sensorView, "di-atas-penuh") == 0);
   {
     static const char *lastSensorView = "";
     if (strcmp(sensorView, lastSensorView) != 0) {
-      if (countingWater) {
+      if (strcmp(sensorView, "di-atas-penuh") == 0) {
+        LOGW("SENS", "Jarak %.1f cm di atas titik penuh %.0f cm — cek posisi sensor / objek di depan muka sensor.",
+             stableDistanceCm, (double)calPoints[calPointCount - 1].distanceCm);
+      } else if (countingWater) {
         LOGI("SENS", "Sensor menghadap air — menghitung level.");
       } else if (strcmp(sensorView, "di-luar") == 0) {
         LOGW("SENS", "Sensor TIDAK menghadap air: target %.1f cm melebihi dasar toren %.0f cm. Level tidak dihitung.",
