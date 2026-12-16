@@ -57,8 +57,16 @@ function parsePayload(text) {
     const level =
       data.levelPercent ?? data.level_percent ?? data.level ?? data.percent;
     const hasLevel = Number.isFinite(level);
-    // Firmware also publishes valid:false payloads (no stable level yet, stale data).
-    if (!hasLevel && data.valid !== false) return null;
+    // Firmware also publishes valid:false OR non-water target payloads (levelPercent:null
+    // while measuredCm / sensorView reports tembok, langit, objek-dekat, objek-lain).
+    if (
+      !hasLevel &&
+      data.valid !== false &&
+      !Number.isFinite(data.measuredCm) &&
+      typeof data.sensorView !== 'string'
+    ) {
+      return null;
+    }
     return {
       levelPercent: hasLevel ? clamp(level, 0, 100) : null,
       remainingPercent: num(data.remainingPercent),
