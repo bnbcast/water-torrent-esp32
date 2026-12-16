@@ -940,7 +940,7 @@ body::before {
 }
 
 .tank3d-distance {
-  font-size: clamp(28px, 4vw, 38px);
+  font-size: clamp(32px, 4.5vw, 44px);
   font-weight: 800;
   letter-spacing: -0.035em;
   line-height: 1.05;
@@ -1100,7 +1100,7 @@ body::before {
     padding: 8px 10px;
     border-radius: 12px;
   }
-  .tank3d-distance { font-size: 26px; }
+  .tank3d-distance { font-size: 30px; }
   .tank3d-zone { padding: 3px 10px; font-size: 12px; }
   .tank3d-badge { font-size: 10px; }
   .tank3d-controls { top: 8px; right: 8px; }

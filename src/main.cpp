@@ -2219,12 +2219,12 @@ void loop() {
 #endif
 
 #ifdef ENV_DEV
-  if (now - lastPublishMs >= publishIntervalMs) {
+  if (realtimeMode || now - lastPublishMs >= publishIntervalMs) {
     lastPublishMs = now;
     publishLevel();  // dev: ukur + log lokal saja, payload tidak dikirim ke broker
   }
 #else
-  if (mqtt.connected() && now - lastPublishMs >= publishIntervalMs) {
+  if (mqtt.connected() && (realtimeMode || now - lastPublishMs >= publishIntervalMs)) {
     lastPublishMs = now;
     publishLevel();
   }

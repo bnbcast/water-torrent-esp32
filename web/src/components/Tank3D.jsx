@@ -365,7 +365,7 @@ function updateSceneFromProps(state, props, elapsedSec, dtSec) {
   } else if (props.reducedMotion || state.currentDistCm == null) {
     state.currentDistCm = targetDistCm;
   } else {
-    const alpha = clampNum(1 - Math.exp(-dtSec * 16.7), 0, 1);  // tau ~60ms: permukaan mengikuti bacaan baru secepatnya
+    const alpha = clampNum(1 - Math.exp(-dtSec * 35), 0, 1);  // tau ~28ms: permukaan nyaris snap mengikuti bacaan baru
     state.currentDistCm = smoothStep(state.currentDistCm, targetDistCm, alpha);
     if (Math.abs(state.currentDistCm - targetDistCm) < 0.05) state.currentDistCm = targetDistCm;
   }

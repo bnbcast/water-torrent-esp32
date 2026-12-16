@@ -160,7 +160,7 @@
   -webkit-backdrop-filter: blur(16px) saturate(160%);
 }
 .tp-distance-lg {
-  font-size: clamp(24px, 3vw, 34px);
+  font-size: clamp(28px, 3.5vw, 40px);
   font-weight: 800;
   line-height: 1.05;
   font-variant-numeric: tabular-nums;
@@ -182,7 +182,7 @@
 
 @media (max-width: 640px) {
   .tp-bench-overlay { top: 8px; left: 8px; padding: 8px 10px; border-radius: 12px; }
-  .tp-distance-lg { font-size: 26px; }
+  .tp-distance-lg { font-size: 30px; }
 }
 
 /* Halaman log khusus (#/log): layar penuh di desktop, viewport mengisi sisa
