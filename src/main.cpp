@@ -1168,6 +1168,54 @@ static float gSessionDeltaCm = 0.0f;
 static float gSessionDeltaLiter = 0.0f;
 static float gSessionDeltaPct = 0.0f;
 
+// Ringkasan harian (reset otomatis tengah malam WIB via NTP) & deteksi anomali.
+static int gDailyYmd = 0;
+static float gTodayFilledLiter = 0.0f;
+static float gTodayUsedLiter = 0.0f;
+static bool gHasDailyRef = false;
+static float gDailyRefLiter = 0.0f;
+static const char *gLastAlertState = "normal";
+
+static void resetDailyTotals() {
+  gTodayFilledLiter = 0.0f;
+  gTodayUsedLiter = 0.0f;
+  gHasDailyRef = false;
+}
+
+static void updateDailyTotals(float filledLiters, float effectiveCapLiters) {
+  if (isnan(filledLiters) || effectiveCapLiters <= 0.0f) return;
+  if (ntpSynced) {
+    time_t now = time(nullptr);
+    if (now > 1700000000) {
+      struct tm ti;
+      localtime_r(&now, &ti);
+      int ymd = (ti.tm_year + 1900) * 10000 + (ti.tm_mon + 1) * 100 + ti.tm_mday;
+      if (gDailyYmd != 0 && gDailyYmd != ymd) {
+        LOGI("FLOW", "Ganti hari (%d -> %d): reset total harian (kemarin diisi %.1f L, dipakai %.1f L).",
+             gDailyYmd, ymd, gTodayFilledLiter, gTodayUsedLiter);
+        gTodayFilledLiter = 0.0f;
+        gTodayUsedLiter = 0.0f;
+      }
+      gDailyYmd = ymd;
+    }
+  }
+  if (!gHasDailyRef) {
+    gDailyRefLiter = filledLiters;
+    gHasDailyRef = true;
+    return;
+  }
+  // Ambang minimal 0.6% kapasitas agar jitter akustik tidak ikut terhitung pemakaian.
+  const float minDeltaL = fmaxf(0.005f, effectiveCapLiters * 0.006f);
+  const float diffL = filledLiters - gDailyRefLiter;
+  if (diffL >= minDeltaL) {
+    gTodayFilledLiter += diffL;
+    gDailyRefLiter = filledLiters;
+  } else if (diffL <= -minDeltaL) {
+    gTodayUsedLiter += (-diffL);
+    gDailyRefLiter = filledLiters;
+  }
+}
+
 static const char *flowStateToString(FlowState st) {
   switch (st) {
     case FlowState::FILLING:  return "mengisi";
@@ -1191,6 +1239,7 @@ static void resetFlowTracking(bool clearSessionSummary) {
     gSessionDeltaCm = 0.0f;
     gSessionDeltaLiter = 0.0f;
     gSessionDeltaPct = 0.0f;
+    gHasDailyRef = false;
   }
 }
 
@@ -1776,11 +1825,9 @@ static const char *classifyTargetAndUpdateWater(Measurement &m, unsigned long no
     if (shadowWindowLooksLikeWaterFlow()) {
       LOGI("SENS", "Gerakan muka air halus terdeteksi pada %.1f cm — otomatis mengunci target sebagai AIR.", d);
       lockTargetAsWater(d, false);
-    } else if (emptyCm <= 45.0f && nonWaterSteadyBursts >= 2 && m.spreadCm < 1.5f) {
-      // Wadah kecil/gelas (mis. MAX_HEIGHT 8.5 cm): tembok/meja sudah terfilter di >emptyCm,
-      // jadi target tenang yang kembali masuk ke rentang gelas langsung dikunci sebagai air.
-      lockTargetAsWater(d, false);
     } else {
+      // Mode ketat (berlaku untuk gelas maupun toren): tangan/meja diam setelah
+      // sensor dipindah tetap dianggap tembok sampai air benar-benar mengalir atau dikunci.
       return (nonWaterSteadyBursts >= 3) ? "tembok" : "objek-lain";
     }
   }
@@ -2300,6 +2347,7 @@ static void publishLevel() {
                           : NAN;
 
     updateFlowAndSession(burstEndMs, height, level, filledLiters);
+    updateDailyTotals(filledLiters, effCapLiters);
 
     snprintf(levelBuf, sizeof(levelBuf), "%.1f", level);
     snprintf(remPctBuf, sizeof(remPctBuf), "%.1f", remPct);
@@ -2326,6 +2374,29 @@ static void publishLevel() {
   }
 
   const char *flowStateStr = countingWater ? flowStateToString(gFlowState) : "stabil";
+  const char *alertState = "normal";
+  if (strcmp(sensorView, "di-atas-penuh") == 0) {
+    alertState = "luber";
+  } else if (countingWater && gFlowState == FlowState::DRAINING && gSessionDurationSec >= 2700UL) {
+    // Air turun terus-menerus >= 45 menit tanpa berhenti -> indikasi keran lupa ditutup / bocor.
+    alertState = "bocor";
+  } else if (countingWater && gFlowState == FlowState::FILLING && gSessionDurationSec >= 3600UL &&
+             !isnan(levelPct) && levelPct < 95.0f) {
+    // Pengisian berjalan >= 60 menit belum penuh -> indikasi pompa tersangkut / debit kecil.
+    alertState = "pompa-lama";
+  }
+  if (strcmp(alertState, gLastAlertState) != 0) {
+    if (strcmp(alertState, "bocor") == 0) {
+      LOGW("ALERT", "Indikasi KEBOCORAN / keran terbuka: air turun terus selama %lu menit (%.1f L).",
+           (unsigned long)(gSessionDurationSec / 60UL), (double)fabsf(gSessionDeltaLiter));
+    } else if (strcmp(alertState, "pompa-lama") == 0) {
+      LOGW("ALERT", "Pengisian berlangsung lama (%lu menit) dan belum penuh — cek pompa/pipa.",
+           (unsigned long)(gSessionDurationSec / 60UL));
+    } else if (strcmp(alertState, "luber") == 0) {
+      LOGW("ALERT", "Peringatan LUBER: air melewati batas aman penuh!");
+    }
+    gLastAlertState = alertState;
+  }
   lcdShowWaterLevel(countingWater, sensorView, levelPct,
                     (hasStableDistance && countingWater) ? computeFilledLitersForDistance(stableDistanceCm, effCapLiters) : NAN,
                     m.valid ? m.candidateDistanceCm : NAN, flowStateStr);
@@ -2364,6 +2435,7 @@ static void publishLevel() {
            "\"sessionType\":\"%s\",\"sessionActive\":%s,"
            "\"sessionDeltaCm\":%s,\"sessionDeltaLiter\":%s,\"sessionDeltaPct\":%s,"
            "\"sessionStartPct\":%s,\"sessionDurationSec\":%lu,\"etaSec\":%s,"
+           "\"todayFilledLiter\":%.3f,\"todayUsedLiter\":%.3f,\"alertState\":\"%s\","
            "\"autoCal\":%s,"
            "\"validSamples\":%d,\"totalSamples\":%d,"
            "\"tempC\":%.1f,"
@@ -2387,6 +2459,7 @@ static void publishLevel() {
            gSessionType, (gFlowState != FlowState::STABLE && countingWater) ? "true" : "false",
            sessDeltaCmBuf, sessDeltaLBuf, sessDeltaPctBuf,
            sessStartPctBuf, (unsigned long)gSessionDurationSec, etaBuf,
+           (double)gTodayFilledLiter, (double)gTodayUsedLiter, alertState,
            cfg.autoCal ? "true" : "false",
            m.validSamples, m.totalSamples,
            (double)AIR_TEMP_CELSIUS,
@@ -2688,6 +2761,10 @@ static void handleSerialCommand(char *line) {
     resetFlowTracking(true);
     immediateMeasureRequested = true;
     LOGI("FLOW", "Sesi pengisian/pemakaian air di-reset ke 0.");
+  } else if (strcmp(line, "daily reset") == 0) {
+    resetDailyTotals();
+    immediateMeasureRequested = true;
+    LOGI("FLOW", "Ringkasan pemakaian/pengisian air hari ini di-reset ke 0.");
   } else if (strcmp(line, "autocal") == 0 || strncmp(line, "autocal ", 8) == 0) {
     if (strstr(line, " off") != nullptr) cfg.autoCal = false;
     else if (strstr(line, " on") != nullptr) cfg.autoCal = true;

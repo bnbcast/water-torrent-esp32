@@ -95,6 +95,9 @@ function parsePayload(text) {
       sessionStartPct: num(data.sessionStartPct),
       sessionDurationSec: num(data.sessionDurationSec),
       etaSec: num(data.etaSec),
+      todayFilledLiter: num(data.todayFilledLiter),
+      todayUsedLiter: num(data.todayUsedLiter),
+      alertState: typeof data.alertState === 'string' ? data.alertState : 'normal',
       autoCal: data.autoCal === true,
       sensorEmptyCm:
         num(data.sensorEmptyCm),
@@ -676,7 +679,7 @@ export default function App() {
         (entry.tag === 'PWR' && pending.cmd === 'power') ||
         (entry.tag === 'VOL' && pending.cmd.startsWith('volcal')) ||
         (entry.tag === 'CAL' && (pending.cmd.startsWith('cal') || pending.cmd.startsWith('autocal'))) ||
-        (entry.tag === 'FLOW' && pending.cmd.startsWith('session')) ||
+        (entry.tag === 'FLOW' && (pending.cmd.startsWith('session') || pending.cmd.startsWith('daily'))) ||
         (entry.tag === 'CMD' && pending.cmd.startsWith('tank')) ||
         (entry.tag === 'SENS' && (pending.cmd === 'sensor' || pending.cmd.startsWith('target')));
       if (acked) {
@@ -1131,15 +1134,21 @@ export default function App() {
     if (!reading) return;
     const key = reading.stale
       ? 'stale'
-      : reading.valid === false
-        ? 'no-echo'
-        : reading.levelPercent == null
-          ? 'none'
-          : reading.levelPercent < 15
-            ? 'kritis'
-            : reading.levelPercent >= 90
-              ? 'hampir-penuh'
-              : 'normal';
+      : reading.alertState === 'bocor'
+        ? 'bocor'
+        : reading.alertState === 'pompa-lama'
+          ? 'pompa-lama'
+          : reading.alertState === 'luber'
+            ? 'luber'
+            : reading.valid === false
+              ? 'no-echo'
+              : reading.levelPercent == null
+                ? 'none'
+                : reading.levelPercent < 15
+                  ? 'kritis'
+                  : reading.levelPercent >= 90
+                    ? 'hampir-penuh'
+                    : 'normal';
     const prev = prevReadingKeyRef.current;
     prevReadingKeyRef.current = key;
     if (prev === null || prev === key) return;
@@ -1147,15 +1156,21 @@ export default function App() {
     const msg =
       key === 'stale'
         ? 'Data sensor basi (tidak ada echo valid baru).'
-        : key === 'no-echo'
-          ? 'Sensor belum mendapat echo sama sekali.'
-          : key === 'kritis'
-            ? `Level KRITIS ${reading.levelPercent.toFixed(1)}%.`
-            : key === 'hampir-penuh'
-              ? `Level hampir penuh ${reading.levelPercent.toFixed(1)}%.`
-              : key === 'none'
-                ? 'Data sensor hilang — level tidak tersedia.'
-                : `Level kembali normal (${prev} -> normal).`;
+        : key === 'bocor'
+          ? 'Indikasi kebocoran / keran lupa ditutup (air turun terus >= 45 menit).'
+          : key === 'pompa-lama'
+            ? 'Pengisian berlangsung lama (>= 60 menit) belum penuh — periksa pompa.'
+            : key === 'luber'
+              ? 'Peringatan luber: air melampaui batas aman penuh!'
+              : key === 'no-echo'
+                ? 'Sensor belum mendapat echo sama sekali.'
+                : key === 'kritis'
+                  ? `Level KRITIS ${reading.levelPercent.toFixed(1)}%.`
+                  : key === 'hampir-penuh'
+                    ? `Level hampir penuh ${reading.levelPercent.toFixed(1)}%.`
+                    : key === 'none'
+                      ? 'Data sensor hilang — level tidak tersedia.'
+                      : `Level kembali normal (${prev} -> normal).`;
     pushLogText(`[${up}][WARN ][EVENT] ${msg}`);
     if (notifyEnabled && 'Notification' in window && Notification.permission === 'granted') {
       try {
@@ -1680,6 +1695,27 @@ export default function App() {
               <span>0</span><span>25</span><span>50</span><span>75</span><span>100</span>
             </div>
 
+            {reading?.alertState && reading.alertState !== 'normal' && (
+              <div className="target-banner tone-red" role="alert">
+                <div className="target-banner-main">
+                  <span className="target-banner-badge">
+                    {reading.alertState === 'bocor'
+                      ? 'Peringatan: Indikasi Kebocoran / Keran Terbuka'
+                      : reading.alertState === 'pompa-lama'
+                        ? 'Peringatan: Pengisian Berlangsung Lama'
+                        : 'Peringatan: Air Melampaui Batas Penuh (Luber)'}
+                  </span>
+                  <span className="target-banner-desc">
+                    {reading.alertState === 'bocor'
+                      ? 'Permukaan air turun terus selama >= 45 menit tanpa berhenti — periksa keran atau pipa.'
+                      : reading.alertState === 'pompa-lama'
+                        ? 'Air mengisi >= 60 menit namun belum penuh — periksa pompa atau debit sumber air.'
+                        : 'Permukaan air melewati celah aman sensor di tutup atas.'}
+                  </span>
+                </div>
+              </div>
+            )}
+
             <div className={`target-banner tone-${targetInfo.tone}`} role="status">
               <div className="target-banner-main">
                 <span className="target-banner-badge">{targetInfo.badge}</span>
@@ -1820,6 +1856,15 @@ export default function App() {
               {effectiveCapacity > 0 ? formatVolume(effectiveCapacity) : '— L'}
               <span className="cap-edit-icon" aria-hidden="true">{Icons.edit}</span>
             </button>
+          </div>
+          <div className="group-row">
+            <span className="row-icon green">{Icons.chart}</span>
+            <span className="row-label">Ringkasan hari ini</span>
+            <span className="row-value">
+              {reading?.todayFilledLiter != null || reading?.todayUsedLiter != null
+                ? `+${formatVolume(reading?.todayFilledLiter ?? 0)} diisi · -${formatVolume(reading?.todayUsedLiter ?? 0)} dipakai`
+                : '—'}
+            </span>
           </div>
           <div className="group-row last">
             <span className="row-icon orange">{Icons.clock}</span>
