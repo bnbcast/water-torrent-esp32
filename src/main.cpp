@@ -1634,11 +1634,24 @@ static const char *classifyTargetAndUpdateWater(Measurement &m, unsigned long no
     stableDistanceCm = d;
     hasStableDistance = true;
   } else {
-    float alpha = (m.qualityScore >= 85)   ? 0.75f
-                  : (m.qualityScore >= 65) ? 0.60f
-                  : (m.qualityScore >= 40) ? 0.45f
-                                           : 0.30f;
-    stableDistanceCm += alpha * (d - stableDistanceCm);
+    const float diff = d - stableDistanceCm;
+    const float absDiff = fabsf(diff);
+    // Deadband ±0.25 cm saat permukaan diam agar micro-jitter akustik tidak
+    // membuat persen goyang; smoothing tetap responsif saat air benar-benar bergerak.
+    if (gFlowState != FlowState::STABLE || absDiff >= 0.25f) {
+      float alpha;
+      if (gFlowState != FlowState::STABLE || absDiff >= 1.0f) {
+        alpha = (m.qualityScore >= 85)   ? 0.55f
+                : (m.qualityScore >= 65) ? 0.45f
+                : (m.qualityScore >= 40) ? 0.35f
+                                         : 0.25f;
+      } else {
+        alpha = (m.qualityScore >= 85)   ? 0.25f
+                : (m.qualityScore >= 65) ? 0.20f
+                                         : 0.15f;
+      }
+      stableDistanceCm += alpha * diff;
+    }
   }
   lastGoodMs = nowMs;
 
