@@ -115,6 +115,12 @@ function parsePayload(text) {
         typeof data.sensorHealth === 'string' ? data.sensorHealth : null,
       sensorView: typeof data.sensorView === 'string' ? data.sensorView : null,
       probeCm: num(data.probeCm),
+      relay1: data.relay1 === true,
+      relay1Mode: typeof data.relay1Mode === 'string' ? data.relay1Mode : null,
+      relay2: data.relay2 === true,
+      relay2Mode: typeof data.relay2Mode === 'string' ? data.relay2Mode : null,
+      relayLowPct: num(data.relayLowPct),
+      relayHighPct: num(data.relayHighPct),
       tankCapacityLiters:
         num(data.tankCapacityLiters),
       vinMv: num(data.vinMv),
@@ -155,6 +161,12 @@ function parsePayload(text) {
           sensorHealth: null,
           sensorView: null,
           probeCm: null,
+          relay1: false,
+          relay1Mode: null,
+          relay2: false,
+          relay2Mode: null,
+          relayLowPct: null,
+          relayHighPct: null,
           tankCapacityLiters: null,
           vinMv: null,
           vbatMv: null,
@@ -679,6 +691,7 @@ export default function App() {
         (entry.tag === 'PWR' && pending.cmd === 'power') ||
         (entry.tag === 'VOL' && pending.cmd.startsWith('volcal')) ||
         (entry.tag === 'CAL' && (pending.cmd.startsWith('cal') || pending.cmd.startsWith('autocal'))) ||
+        (entry.tag === 'RELAY' && pending.cmd.startsWith('relay')) ||
         (entry.tag === 'FLOW' && (pending.cmd.startsWith('session') || pending.cmd.startsWith('daily'))) ||
         (entry.tag === 'CMD' && pending.cmd.startsWith('tank')) ||
         (entry.tag === 'SENS' && (pending.cmd === 'sensor' || pending.cmd.startsWith('target')));
@@ -2161,11 +2174,44 @@ export default function App() {
             </>
           )}
 
+          <div className="cal-row">
+            <span className="row-label">Relay 1 — pompa isi (GPIO26)</span>
+            <span className="row-value">
+              {reading ? `${reading.relay1 ? 'ON' : 'OFF'} · ${reading.relay1Mode ?? 'manual'}` : '—'}
+            </span>
+            <button type="button" className="pill-btn" onClick={() => deviceCommand('Relay 1 AUTO', 'relay1 auto')}>
+              Auto
+            </button>
+            <button type="button" className="pill-btn" onClick={() => deviceCommand('Relay 1 ON', 'relay1 on')}>
+              ON
+            </button>
+            <button type="button" className="pill-btn" onClick={() => deviceCommand('Relay 1 OFF', 'relay1 off')}>
+              OFF
+            </button>
+          </div>
+
+          <div className="cal-row">
+            <span className="row-label">Relay 2 — kuras (GPIO27)</span>
+            <span className="row-value">
+              {reading ? `${reading.relay2 ? 'ON' : 'OFF'} · ${reading.relay2Mode ?? 'manual'}` : '—'}
+            </span>
+            <button type="button" className="pill-btn" onClick={() => deviceCommand('Relay 2 AUTO', 'relay2 auto')}>
+              Auto
+            </button>
+            <button type="button" className="pill-btn" onClick={() => deviceCommand('Relay 2 ON', 'relay2 on')}>
+              ON
+            </button>
+            <button type="button" className="pill-btn" onClick={() => deviceCommand('Relay 2 OFF', 'relay2 off')}>
+              OFF
+            </button>
+          </div>
+
           <div className="cal-row cal-row-foot">
             <span className="cap-note">
               Terisi <b>{water.filledLiters != null ? formatVolume(water.filledLiters) : '—'}</b> ·
               Belum terisi <b>{water.unfilledLiters != null ? formatVolume(water.unfilledLiters) : '—'}</b> ·
-              Kapasitas <b>{formatVolume(effectiveCapacity)}</b> ({water.capacitySource})
+              Kapasitas <b>{formatVolume(effectiveCapacity)}</b> ({water.capacitySource}) ·
+              Relay auto: isi ≤{reading?.relayLowPct ?? 20}% / mati ≥{reading?.relayHighPct ?? 90}%
             </span>
             <button
               type="button"

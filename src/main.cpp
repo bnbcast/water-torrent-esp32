@@ -196,6 +196,10 @@ static const int ECHO_PIN = 14;
 static const int LED_PIN = 2;
 static const int LCD_SDA_PIN = 21;  // I2C SDA standar ESP32 (opsional: LCD 16x2 PCF8574 0x27/0x3F)
 static const int LCD_SCL_PIN = 22;  // I2C SCL standar ESP32
+static const int RELAY1_PIN = 26;   // IN1 modul relay SRD-05VDC (pompa isi)
+static const int RELAY2_PIN = 27;   // IN2 modul relay SRD-05VDC (kuras/aux)
+static const bool RELAY_ACTIVE_LOW = true;  // modul SRD biru: IN LOW = relay ON
+static const unsigned long RELAY_AUTO_MAX_RUN_MS = 30UL * 60UL * 1000UL;  // pengaman pompa auto
 static const unsigned long PUBLISH_INTERVAL_MS = 2000;
 static const unsigned long PING_TIMEOUT_US = 25000;  // ~4.3 m
 static const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
@@ -221,6 +225,10 @@ struct AppConfig {
   String githubRepo;
   float tankCapacityLiters = 0.0f;  // 0 = estimasi otomatis dari geometri kalibrasi
   bool autoCal = false;             // belajar otomatis batas kosong terdalam saat air surut
+  uint8_t relay1Mode = 0;           // 0=manual (boot selalu OFF), 1=auto pompa isi
+  uint8_t relay2Mode = 0;           // 0=manual, 1=auto kuras (kebalikan ambang relay1)
+  float relayLowPct = 20.0f;        // auto-isi ON saat level <= ini
+  float relayHighPct = 90.0f;       // auto-isi OFF / auto-kuras ON saat level >= ini
 
   bool useTls() const { return mqttPort == 8883; }
 };
@@ -367,6 +375,84 @@ static void logf(LogLevel lvl, const char *tag, const char *fmt, ...) {
 #define LOGW(tag, ...) logf(LogLevel::WARN, tag, __VA_ARGS__)
 #define LOGI(tag, ...) logf(LogLevel::INFO, tag, __VA_ARGS__)
 #define LOGD(tag, ...) logf(LogLevel::DEBUG, tag, __VA_ARGS__)
+
+// ------------------------- Relay output (SRD-05VDC di GPIO26/GPIO27) -------------------------
+// Fail-safe: boot selalu OFF, keadaan ON manual tidak pernah dipulihkan dari
+// NVS (hanya mode + ambang yang disimpan). Interlock: menyalakan satu relay
+// memaksa relay lain OFF, supaya pompa isi dan pompa kuras tidak pernah
+// berlawanan arah bersamaan.
+static bool relayOn[2] = {false, false};
+static unsigned long relayOnSinceMs[2] = {0, 0};
+static bool relayAutoLatch[2] = {false, false};  // timeout auto: tetap OFF s.d. level aman
+
+static const char *relayModeStr(int idx) {
+  return ((idx == 0 ? cfg.relay1Mode : cfg.relay2Mode) == 1) ? "auto" : "manual";
+}
+
+static void relayApply(int idx, bool on, const char *why) {
+  const int pin = (idx == 0) ? RELAY1_PIN : RELAY2_PIN;
+  digitalWrite(pin, (RELAY_ACTIVE_LOW ? !on : on) ? HIGH : LOW);
+  if (on && !relayOn[idx]) relayOnSinceMs[idx] = millis();
+  if (!on) relayOnSinceMs[idx] = 0;
+  relayOn[idx] = on;
+  LOGI("RELAY", "Relay%d %s (%s) mode=%s", idx + 1, on ? "ON" : "OFF", why, relayModeStr(idx));
+}
+
+static void relaySetManual(int idx, bool on) {
+  if (idx == 0) cfg.relay1Mode = 0; else cfg.relay2Mode = 0;
+  relayAutoLatch[idx] = false;
+  if (on) relayApply(1 - idx, false, "interlock");
+  relayApply(idx, on, "manual");
+}
+
+static void relaySetAuto(int idx) {
+  if (idx == 0) cfg.relay1Mode = 1; else cfg.relay2Mode = 1;
+  relayAutoLatch[idx] = false;
+  LOGI("RELAY", "Relay%d mode AUTO (isi <=%.0f%% / mati >=%.0f%%).", idx + 1,
+       (double)cfg.relayLowPct, (double)cfg.relayHighPct);
+}
+
+static void relayInitOff() {
+  pinMode(RELAY1_PIN, OUTPUT);
+  pinMode(RELAY2_PIN, OUTPUT);
+  digitalWrite(RELAY1_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW);
+  digitalWrite(RELAY2_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW);
+  relayOn[0] = relayOn[1] = false;
+  relayOnSinceMs[0] = relayOnSinceMs[1] = 0;
+}
+
+// Dipanggil tiap publishLevel dengan level segar terverifikasi. Sensor tidak
+// menghitung air (tembok/langit/no-echo/dll) -> relay auto selalu OFF.
+static void updateRelaysAuto(bool freshWater, float levelPct) {
+  for (int idx = 0; idx < 2; idx++) {
+    const bool isAuto = ((idx == 0 ? cfg.relay1Mode : cfg.relay2Mode) == 1);
+    if (!isAuto) continue;
+    bool want = false;
+    if (freshWater && !isnan(levelPct)) {
+      if (idx == 0) {  // pompa isi: ON di rendah, OFF di penuh
+        if (levelPct >= cfg.relayHighPct) relayAutoLatch[idx] = false;
+        want = relayOn[idx] ? (levelPct < cfg.relayHighPct) : (levelPct <= cfg.relayLowPct);
+      } else {         // kuras: ON di penuh, OFF di rendah
+        if (levelPct <= cfg.relayLowPct) relayAutoLatch[idx] = false;
+        want = relayOn[idx] ? (levelPct > cfg.relayLowPct) : (levelPct >= cfg.relayHighPct);
+      }
+      if (relayAutoLatch[idx]) want = false;
+      if (want && relayOn[idx] && relayOnSinceMs[idx] != 0 &&
+          (millis() - relayOnSinceMs[idx] > RELAY_AUTO_MAX_RUN_MS)) {
+        relayAutoLatch[idx] = true;
+        want = false;
+        LOGW("RELAY",
+             "Relay%d auto berhenti: menyala terus >%lu menit (pengaman pompa). "
+             "Aktif lagi otomatis setelah level mencapai zona aman.",
+             idx + 1, (unsigned long)(RELAY_AUTO_MAX_RUN_MS / 60000UL));
+      }
+    } else {
+      relayAutoLatch[idx] = false;  // sensor pulih -> evaluasi ulang dari awal
+    }
+    if (want && !relayOn[idx]) relayApply(1 - idx, false, "interlock-auto");
+    if (want != relayOn[idx]) relayApply(idx, want, "auto");
+  }
+}
 
 // Kirim log yang tertahan sebelum MQTT terhubung (trace boot) ke topik log.
 #ifndef ENV_DEV
@@ -633,6 +719,10 @@ static void loadConfig() {
     cfg.githubRepo = prefs.getString("gh_repo", cfg.githubRepo);
     cfg.tankCapacityLiters = prefs.getFloat("tank_liters", cfg.tankCapacityLiters);
     cfg.autoCal = prefs.getBool("auto_cal", cfg.autoCal);
+    cfg.relay1Mode = prefs.getUChar("relay1_m", 0);
+    cfg.relay2Mode = prefs.getUChar("relay2_m", 0);
+    cfg.relayLowPct = prefs.getFloat("relay_lo", 20.0f);
+    cfg.relayHighPct = prefs.getFloat("relay_hi", 90.0f);
     float savedCalEmpty = prefs.getFloat("cal_empty", NAN);
     float savedCalFull = prefs.getFloat("cal_full", NAN);
     volBucketLiters = prefs.getFloat("vol_bucket", 20.0f);
@@ -683,6 +773,13 @@ static void loadConfig() {
       cfg.tankCapacityLiters > 100000.0f) {
     cfg.tankCapacityLiters = 0.0f;
   }
+  if (cfg.relay1Mode > 1) cfg.relay1Mode = 0;
+  if (cfg.relay2Mode > 1) cfg.relay2Mode = 0;
+  if (isnan(cfg.relayLowPct) || isnan(cfg.relayHighPct) || cfg.relayLowPct < 0.0f ||
+      cfg.relayHighPct > 100.0f || cfg.relayHighPct - cfg.relayLowPct < 5.0f) {
+    cfg.relayLowPct = 20.0f;
+    cfg.relayHighPct = 90.0f;
+  }
 
   LOGI("CFG", "WiFi tersimpan : %s", isPlaceholder(cfg.wifiSsid) ? "(belum ada)" : cfg.wifiSsid.c_str());
   LOGI("CFG", "MQTT broker    : %s:%d (topik %s)", cfg.mqttHost.c_str(), cfg.mqttPort, cfg.mqttTopic.c_str());
@@ -701,6 +798,10 @@ static void saveConfig() {
     prefs.putString("gh_repo", cfg.githubRepo);
     prefs.putFloat("tank_liters", cfg.tankCapacityLiters);
     prefs.putBool("auto_cal", cfg.autoCal);
+    prefs.putUChar("relay1_m", cfg.relay1Mode);
+    prefs.putUChar("relay2_m", cfg.relay2Mode);
+    prefs.putFloat("relay_lo", cfg.relayLowPct);
+    prefs.putFloat("relay_hi", cfg.relayHighPct);
     prefs.putFloat("cal_empty", calPoints[0].distanceCm);
     prefs.putFloat("cal_full", calPoints[calPointCount - 1].distanceCm);
     prefs.end();
@@ -2366,6 +2467,8 @@ static void publishLevel() {
     }
   }
 
+  updateRelaysAuto(countingWater && currentValid && !isnan(levelPct), levelPct);
+
   if (gSessionHasData) {
     snprintf(sessDeltaCmBuf, sizeof(sessDeltaCmBuf), "%.2f", gSessionDeltaCm);
     snprintf(sessDeltaLBuf, sizeof(sessDeltaLBuf), "%.3f", gSessionDeltaLiter);
@@ -2436,7 +2539,7 @@ static void publishLevel() {
            "\"sessionDeltaCm\":%s,\"sessionDeltaLiter\":%s,\"sessionDeltaPct\":%s,"
            "\"sessionStartPct\":%s,\"sessionDurationSec\":%lu,\"etaSec\":%s,"
            "\"todayFilledLiter\":%.3f,\"todayUsedLiter\":%.3f,\"alertState\":\"%s\","
-           "\"autoCal\":%s,"
+           "\"autoCal\":%s,\"relay1\":%s,\"relay1Mode\":\"%s\",\"relay2\":%s,\"relay2Mode\":\"%s\",\"relayLowPct\":%.1f,\"relayHighPct\":%.1f,"
            "\"validSamples\":%d,\"totalSamples\":%d,"
            "\"tempC\":%.1f,"
            "\"sensorEmptyCm\":%.1f,\"sensorFullCm\":%.1f,"
@@ -2461,6 +2564,9 @@ static void publishLevel() {
            sessStartPctBuf, (unsigned long)gSessionDurationSec, etaBuf,
            (double)gTodayFilledLiter, (double)gTodayUsedLiter, alertState,
            cfg.autoCal ? "true" : "false",
+           relayOn[0] ? "true" : "false", relayModeStr(0),
+           relayOn[1] ? "true" : "false", relayModeStr(1),
+           (double)cfg.relayLowPct, (double)cfg.relayHighPct,
            m.validSamples, m.totalSamples,
            (double)AIR_TEMP_CELSIUS,
            (double)emptyCm, (double)fullCm,
@@ -2623,7 +2729,7 @@ static void handleSerialCommand(char *line) {
   LOGI("CMD", "Perintah serial diterima: %s", line);
 
   if (strcmp(line, "help") == 0) {
-    LOGI("CMD", "Perintah: help | status | wifi [scan|status] | mqtt [status] | power/listrik | time | sensor [test] | target lock | session reset | autocal [on|off] | tank [liter|auto <diameterCm>|reset] | cal [show|auto [diameterCm]|preset <emptyCm> <fullCm> <liter>|empty [cm]|full [cm]|reset] | volcal [start <liter>|add|done [full]|show|reset] | ota | ping [teks] | loglevel ERROR|WARN|INFO|DEBUG | realtime [on|off] | restart");
+    LOGI("CMD", "Perintah: help | status | wifi [scan|status] | mqtt [status] | power/listrik | time | sensor [test] | target lock | session reset | autocal [on|off] | tank [liter|auto <diameterCm>|reset] | cal [show|auto [diameterCm]|preset <emptyCm> <fullCm> <liter>|empty [cm]|full [cm]|reset] | volcal [start <liter>|add|done [full]|show|reset] | ota | ping [teks] | loglevel ERROR|WARN|INFO|DEBUG | realtime [on|off] | relay [show|1 on|off|auto|2 on|off|auto|thresholds <lo> <hi>] | restart");
   } else if (strcmp(line, "status") == 0) {
     logPeriodicDiagnostics();
     LOGI("CMD", "WiFi: %s ssid='%s' ip=%s rssi=%d | MQTT: %s %s:%d topik=%s state=%d | "
@@ -2772,6 +2878,37 @@ static void handleSerialCommand(char *line) {
     saveConfig();
     immediateMeasureRequested = true;
     LOGI("CAL", "Auto-kalibrasi adaptif %s.", cfg.autoCal ? "AKTIF" : "MATI");
+  } else if (strcmp(line, "relay show") == 0 || strcmp(line, "relays") == 0) {
+    LOGI("RELAY", "R1 isi (GPIO%d) %s mode=%s | R2 kuras (GPIO%d) %s mode=%s | ambang auto: isi <=%.0f%% mati >=%.0f%%",
+         RELAY1_PIN, relayOn[0] ? "ON" : "OFF", relayModeStr(0),
+         RELAY2_PIN, relayOn[1] ? "ON" : "OFF", relayModeStr(1),
+         (double)cfg.relayLowPct, (double)cfg.relayHighPct);
+  } else if (strncmp(line, "relay1 ", 7) == 0 || strncmp(line, "relay2 ", 7) == 0) {
+    const int idx = (line[5] == '1') ? 0 : 1;
+    const char *arg = line + 7;
+    if (strcmp(arg, "on") == 0) {
+      relaySetManual(idx, true);   // interlock: relay lain dipaksa OFF
+      saveConfig();
+    } else if (strcmp(arg, "off") == 0) {
+      relaySetManual(idx, false);
+      saveConfig();
+    } else if (strcmp(arg, "auto") == 0) {
+      relaySetAuto(idx);
+      saveConfig();
+    } else {
+      LOGW("RELAY", "Format: relay%d on|off|auto", idx + 1);
+    }
+  } else if (strncmp(line, "relay thresholds ", 17) == 0) {
+    float lo = NAN, hi = NAN;
+    if (sscanf(line + 17, "%f %f", &lo, &hi) == 2 && lo >= 0.0f && hi <= 100.0f && hi - lo >= 5.0f) {
+      cfg.relayLowPct = lo;
+      cfg.relayHighPct = hi;
+      saveConfig();
+      LOGI("RELAY", "Ambang auto disimpan: relay1 isi ON <=%.0f%% mati >=%.0f%% (relay2 kuras kebalikannya).",
+           (double)lo, (double)hi);
+    } else {
+      LOGW("RELAY", "Format: relay thresholds <rendah persen> <tinggi persen>, contoh: relay thresholds 20 90 (selisih >= 5).");
+    }
   } else if (strcmp(line, "tank") == 0 || strncmp(line, "tank ", 5) == 0) {
     const char *capSrc = "otomatis";
     float effCap = getEffectiveCapacityLiters(capSrc);
@@ -3100,6 +3237,7 @@ void setup() {
   pinMode(TRIG_PIN, OUTPUT);
   pinMode(ECHO_PIN, INPUT_PULLUP);
   pinMode(LED_PIN, OUTPUT);
+  relayInitOff();  // relay selalu OFF saat boot (fail-safe, sebelum konfigurasi lain)
   digitalWrite(TRIG_PIN, LOW);
   digitalWrite(LED_PIN, LOW);
   lcdInit();

@@ -53,6 +53,7 @@ Di CI, `src/secrets.h` firmware **digenerate otomatis** dari repo variables `VIT
 
 ```
 HC-SR04: VCC -> 5V | TRIG -> GPIO13 | ECHO -> GPIO14 LEWAT divider 1k/2k (sensor 5V, ESP32 3.3V!) | GND bersama
+Relay SRD-05VDC x2 (opsional, otomasi pompa): VCC -> 5V (daya >=1A disarankan) | GND bersama | IN1 -> GPIO26 (pompa isi) | IN2 -> GPIO27 (kuras) — modul aktif LOW (IN LOW = ON), kontak 10A/250VAC resistif saja: pompa induktif <=~3A + RC snubber + sekring, wiring 220V terpisah dari sisi SELV dan tidak boleh disentuh saat bertegangan
 ```
 
 ```powershell
@@ -196,6 +197,8 @@ Serial monitor juga command shell:
 | `ping` / `ping <teks>` | log diagnostik / gema teks apa adanya dengan tag `PONG` ke log MQTT (tes jalur perintah) |
 | `loglevel ERROR\|WARN\|INFO\|DEBUG` | ubah level log runtime |
 | `realtime on\|off` | publish tiap burst (~1-2 dtk, default aktif) / hemat: hanya saat berubah + heartbeat 60 dtk |
+| `relay1 on\|off\|auto` / `relay2 on\|off\|auto` | kontrol relay SRD (isi/kuras): manual on/off atau auto mengikuti ambang level; interlock — satu ON memaksa lain OFF; boot selalu OFF (fail-safe) |
+| `relay thresholds <rendah%> <tinggi%>` | ambang auto (default 20/90): relay1 isi ON ≤rendah, OFF ≥tinggi; relay2 kuras kebalikannya; maks. nyala auto 30 menit lalu berhenti sampai level aman |
 | `restart` | restart ESP32 |
 
 Perintah yang sama juga diterima lewat MQTT `toren/cmd` (payload teks polos, mis. `ota`, `ping`, `tank 1000` — dan bentuk lama `{"action":"ota"}` tetap dikenali).
