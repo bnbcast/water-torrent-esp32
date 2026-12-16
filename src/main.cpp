@@ -183,7 +183,7 @@ static const float VBAT_DIVIDER_RATIO = 3.0f;
 // Pipeline pengukuran HC-SR04 (robust): satu publish = satu burst ping.
 static const int PINGS_PER_BURST = 15;
 static const int DISCARD_FIRST_PINGS = 2;       // ping pemanasan, dibuang
-static const unsigned long PING_INTERVAL_MS = 75;  // HC-SR04 minta >= 60 ms antar-ping
+static const unsigned long PING_INTERVAL_MS = 60;  // minimum datasheet HC-SR04: burst ~1 dtk
 static const int MIN_VALID_SAMPLES = 5;         // kurang dari ini burst dianggap tidak valid
 static const float MIN_DISTANCE_CM = 2.0f;      // batas fisik HC-SR04
 static const float MAX_DISTANCE_CM = 400.0f;    // batas fisik HC-SR04
@@ -192,7 +192,7 @@ static const float GATE_ABOVE_EMPTY_CM = 15.0f; // echo lebih jauh dari titik ko
 static const int TRIG_PIN = 13;
 static const int ECHO_PIN = 14;
 static const int LED_PIN = 2;
-static const unsigned long PUBLISH_INTERVAL_MS = 5000;
+static const unsigned long PUBLISH_INTERVAL_MS = 2000;
 static const unsigned long PING_TIMEOUT_US = 25000;  // ~4.3 m
 static const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
 static const unsigned long WIFI_DOWN_RESTART_MS = 15000;
@@ -816,7 +816,8 @@ static uint32_t diagMqttConnects = 0;
 static uint32_t diagMqttFailures = 0;
 static uint32_t diagPublishFailures = 0;
 static bool ntpSynced = false;
-static unsigned long publishIntervalMs = PUBLISH_INTERVAL_MS;  // adaptif: 2 dtk saat muka air bergerak cepat
+static unsigned long publishIntervalMs = PUBLISH_INTERVAL_MS;
+static bool realtimeMode = true;  // publish tiap burst (~1-2 dtk); matikan: perintah `realtime off`  // adaptif: 2 dtk saat muka air bergerak cepat
 // Hemat biaya broker: publish MQTT hanya bila level berubah berarti / status berubah / heartbeat 60 dtk.
 static bool hasPublished = false;
 static bool lastPublishedValid = false;
@@ -1467,11 +1468,11 @@ static void publishLevel() {
   float dtSec = (prevBurstMs == 0) ? 6.0f : (float)(burstEndMs - prevBurstMs) / 1000.0f;
   lastBurstMs = burstEndMs;
 
-  // Adaptif: muka air bergerak cepat -> publish lebih rapat (2 dtk), stabil -> 5 dtk.
+  // Adaptif: muka air bergerak cepat -> publish 1 dtk, stabil -> 2 dtk.
   const float prevStableCm = stableDistanceCm;
   const bool movingFast = m.valid && hasStableDistance &&
                           fabsf(m.candidateDistanceCm - prevStableCm) > 3.0f;
-  publishIntervalMs = movingFast ? 2000UL : PUBLISH_INTERVAL_MS;
+  publishIntervalMs = movingFast ? 1000UL : PUBLISH_INTERVAL_MS;
 
   // Freeze detector: kandidat hampir identik (& sebaran ~0) terlalu lama.
   if (m.valid) {
@@ -1607,12 +1608,12 @@ static void publishLevel() {
 #ifdef ENV_DEV
   const bool shouldPublish = true;  // dev: tiap burst terlihat untuk debugging
 #else
-  // Prod hemat biaya broker: publish hanya saat berubah berarti / status berubah / heartbeat 60 dtk.
+  // Prod: publish saat berubah berarti / status berubah / heartbeat 60 dtk — atau selalu bila realtimeMode.
   const bool levelChanged = hasStableDistance &&
                             (!hasPublished || fabsf(levelPct - lastPublishedLevelPct) >= 0.5f ||
                              fabsf(stableDistanceCm - lastPublishedDistanceCm) >= 1.0f);
   const bool shouldPublish = !hasPublished || currentValid != lastPublishedValid ||
-                             stale != lastPublishedStale || levelChanged ||
+                             stale != lastPublishedStale || levelChanged || realtimeMode ||
                              (burstEndMs - lastPublishedMs >= 60000UL);
 #endif
   if (!shouldPublish) {
@@ -1739,7 +1740,7 @@ static void handleSerialCommand(char *line) {
   LOGI("CMD", "Perintah serial diterima: %s", line);
 
   if (strcmp(line, "help") == 0) {
-    LOGI("CMD", "Perintah: help | status | wifi [scan|status] | mqtt [status] | power/listrik | time | sensor [test] | tank [liter|auto <diameterCm>|reset] | cal [show|empty|full|reset] | volcal [start <liter>|add|done [full]|show|reset] | ota | ping [teks] | loglevel ERROR|WARN|INFO|DEBUG | restart");
+    LOGI("CMD", "Perintah: help | status | wifi [scan|status] | mqtt [status] | power/listrik | time | sensor [test] | tank [liter|auto <diameterCm>|reset] | cal [show|empty|full|reset] | volcal [start <liter>|add|done [full]|show|reset] | ota | ping [teks] | loglevel ERROR|WARN|INFO|DEBUG | realtime [on|off] | restart");
   } else if (strcmp(line, "status") == 0) {
     logPeriodicDiagnostics();
     LOGI("CMD", "WiFi: %s ssid='%s' ip=%s rssi=%d | MQTT: %s %s:%d topik=%s state=%d | "
@@ -1963,6 +1964,11 @@ static void handleSerialCommand(char *line) {
     else if (strcmp(lv, "DEBUG") == 0) gLogLevel = LogLevel::DEBUG;
     else LOGW("CMD", "Level tidak dikenal: %s (ERROR|WARN|INFO|DEBUG)", lv);
     LOGI("CMD", "Level log diatur ke %s", levelToString(gLogLevel));
+  } else if (strcmp(line, "realtime") == 0 || strcmp(line, "realtime on") == 0 || strcmp(line, "realtime off") == 0) {
+    if (strstr(line, " off") != nullptr) realtimeMode = false;
+    else if (strstr(line, " on") != nullptr) realtimeMode = true;
+    else realtimeMode = !realtimeMode;
+    LOGI("CMD", "Mode realtime %s (publish tiap burst ~1-2 dtk)", realtimeMode ? "AKTIF" : "MATI");
   } else if (strcmp(line, "restart") == 0) {
     LOGW("CMD", "Restart diminta dari serial...");
     delay(200);
@@ -2089,6 +2095,7 @@ void setup() {
        resetReasonToString(resetReason), (int)resetReason,
        (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMinFreeHeap(),
        (unsigned)ESP.getMaxAllocHeap(), ESP.getPsramSize() > 0 ? "ada" : "tidak");
+  loadConfig();  // isi kalibrasi dulu agar log boot menampilkan jarak yang benar
   LOGI("BOOT", "Pin TRIG=%d ECHO=%d LED=%d | kalibrasi titik: %d (jarak %0.0f..%0.0f cm) | suhu asumsi %.1f C | publish tiap %lu ms",
        TRIG_PIN, ECHO_PIN, LED_PIN, calPointCount,
        (double)calPoints[0].distanceCm,
@@ -2112,7 +2119,6 @@ void setup() {
   updateCrashBlackbox("boot");
 
   WiFi.onEvent(onWiFiEvent);
-  loadConfig();
 
   // 1) Coba WiFi tersimpan. 2) Gagal/kosong -> hotspot setup (tidak kembali).
   bool wifiConnected = false;

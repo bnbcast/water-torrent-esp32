@@ -195,6 +195,7 @@ Serial monitor juga command shell:
 | `ota` | periksa & unduh firmware terbaru dari GitHub Releases |
 | `ping` / `ping <teks>` | log diagnostik / gema teks apa adanya dengan tag `PONG` ke log MQTT (tes jalur perintah) |
 | `loglevel ERROR\|WARN\|INFO\|DEBUG` | ubah level log runtime |
+| `realtime on\|off` | publish tiap burst (~1-2 dtk, default aktif) / hemat: hanya saat berubah + heartbeat 60 dtk |
 | `restart` | restart ESP32 |
 
 Perintah yang sama juga diterima lewat MQTT `toren/cmd` (payload teks polos, mis. `ota`, `ping`, `tank 1000` — dan bentuk lama `{"action":"ota"}` tetap dikenali).
