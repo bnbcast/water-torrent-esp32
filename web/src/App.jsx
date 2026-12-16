@@ -494,6 +494,8 @@ export default function App() {
   const [capDraft, setCapDraft] = useState('');
   const [diameterDraft, setDiameterDraft] = useState('');
   const [bucketDraft, setBucketDraft] = useState('20');
+  const [emptyCmDraft, setEmptyCmDraft] = useState('');
+  const [fullCmDraft, setFullCmDraft] = useState('');
   const [otaProgressOpen, setOtaProgressOpen] = useState(false);
   const [otaStartedAt, setOtaStartedAt] = useState(0);
   const mqttClientRef = useRef(null);
@@ -575,6 +577,7 @@ export default function App() {
         (entry.tag === 'MQTT' && pending.cmd.startsWith('mqtt')) ||
         (entry.tag === 'PWR' && pending.cmd === 'power') ||
         (entry.tag === 'VOL' && pending.cmd.startsWith('volcal')) ||
+        (entry.tag === 'CAL' && pending.cmd.startsWith('cal')) ||
         (entry.tag === 'SENS' && pending.cmd === 'sensor');
       if (acked) {
         clearTimeout(pending.timer);
@@ -1157,6 +1160,29 @@ export default function App() {
     }
     const liters = Math.PI * (d / 2) * (d / 2) * span / 1000;
     setCapDraft(String(Math.round(liters)));
+  };
+
+  // Titik kalibrasi level dari meteran: firmware menerima `cal empty <cm>` /
+  // `cal full <cm>` sehingga toren tidak perlu dikuras/diisi untuk kalibrasi.
+  const sendCalNumeric = (which) => {
+    const raw = which === 'empty' ? emptyCmDraft : fullCmDraft;
+    const v = parseFloat(raw);
+    const inRange = which === 'empty' ? v >= 5 && v <= 400 : v >= 2 && v <= 395;
+    if (!Number.isFinite(v) || !inRange) {
+      setPopup({
+        tone: 'warn',
+        title: 'Jarak tidak valid',
+        message:
+          which === 'empty'
+            ? 'Isi jarak kosong (sensor ke dasar toren) 5–400 cm sesuai meteran.'
+            : 'Isi jarak penuh (sensor ke garis air penuh) 2–395 cm sesuai meteran.',
+      });
+      return;
+    }
+    deviceCommand(
+      which === 'empty' ? 'Atur titik kosong (meteran)' : 'Atur titik penuh (meteran)',
+      `cal ${which} ${v}`,
+    );
   };
 
   const commitCapacity = (raw) => {
@@ -1868,7 +1894,7 @@ export default function App() {
                 <b>{effectiveVolume != null ? formatVolume(effectiveVolume) : 'belum diketahui'}</b>
                 {effectiveCapacity > 0 ? ` (kapasitas ${formatVolume(effectiveCapacity)})` : ''}
                 <br />
-                Pilih preset, hitung dari diameter, atau kalibrasi tuang bertingkat — bisa dikoreksi kapan saja.
+                Atur titik kalibrasi level, pilih preset, hitung dari diameter, atau kalibrasi tuang bertingkat — bisa dikoreksi kapan saja.
               </p>
 
               <label className="cap-label" htmlFor="cap-input">Kapasitas (liter)</label>
@@ -1896,6 +1922,73 @@ export default function App() {
                     {p < 1 ? '250 ml' : `${p} L`}
                   </button>
                 ))}
+              </div>
+
+              <div className="cap-auto-box">
+                <div className="cap-auto-title">Titik kalibrasi level — tinggi &amp; persen air</div>
+                <p className="cap-note">
+                  Titik sekarang: kosong <b>{reading?.sensorEmptyCm ?? 120} cm</b> · penuh{' '}
+                  <b>{reading?.sensorFullCm ?? 20} cm</b> · jarak sensor sekarang{' '}
+                  <b>{reading?.distanceCm != null ? `${reading.distanceCm} cm` : '—'}</b>. Tinggi air =
+                  jarak kosong − jarak sekarang; persen dan volume mengikuti titik ini.
+                </p>
+                <div className="cap-auto-row">
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    disabled={reading?.distanceCm == null || !reading?.valid}
+                    onClick={() => deviceCommand('Tangkap titik kosong', 'cal empty')}
+                  >
+                    1 · Tangkap kosong
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    disabled={reading?.distanceCm == null || !reading?.valid}
+                    onClick={() => deviceCommand('Tangkap titik penuh', 'cal full')}
+                  >
+                    2 · Tangkap penuh
+                  </button>
+                </div>
+                <p className="cap-note">
+                  Otomatis: kuras toren sampai kosong → tombol 1; isi sampai penuh → tombol 2.
+                  Atau isi angka meteran langsung (tanpa perlu kuras/isi toren):
+                </p>
+                <div className="cap-auto-row">
+                  <input
+                    type="number"
+                    min="5"
+                    max="400"
+                    value={emptyCmDraft}
+                    onChange={(e) => setEmptyCmDraft(e.target.value)}
+                    placeholder="Kosong cm"
+                    aria-label="Jarak kosong dalam sentimeter"
+                  />
+                  <button type="button" className="pill-btn" onClick={() => sendCalNumeric('empty')}>
+                    Kirim
+                  </button>
+                  <input
+                    type="number"
+                    min="2"
+                    max="395"
+                    value={fullCmDraft}
+                    onChange={(e) => setFullCmDraft(e.target.value)}
+                    placeholder="Penuh cm"
+                    aria-label="Jarak penuh dalam sentimeter"
+                  />
+                  <button type="button" className="pill-btn" onClick={() => sendCalNumeric('full')}>
+                    Kirim
+                  </button>
+                </div>
+                <div className="cap-auto-row">
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    onClick={() => deviceCommand('Reset titik kalibrasi', 'cal reset')}
+                  >
+                    Reset titik ke default
+                  </button>
+                </div>
               </div>
 
               <div className="cap-auto-box">

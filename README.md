@@ -75,7 +75,7 @@ Setiap publish = satu burst, bukan satu ping:
 - `quality`/`qualityScore`/`spreadCm` ikut di payload; counter diagnostik lengkap (burst/sample/step-rejection) tersedia lewat `/api/status` dan log serial, tidak di setiap publish (payload hemat bandwidth). Burst tanpa echo valid menerbitkan `valid:false` (+ level terakhir sebagai `stale:true`), bukan level karangan.
 - Kompensasi suhu memakai rumus kecepatan suara `331,3 + 0,606·T` dengan `AIR_TEMP_CELSIUS` (asumsi 28 °C — tiap 10 °C meleset ~1,8% jarak; sesuaikan dengan kondisi toren atau tambahkan sensor suhu nanti).
 
-**Kalibrasi** di `DEFAULT_CAL_POINTS` (`src/main.cpp`): pasangan (jarak sensor→air, persen level) terurut dari toren kosong ke penuh aman. Default dua titik `{120 cm, 0%}` → `{20 cm, 100%}`. Toren silinder cukup dua titik; toren mengerucut tambahkan titik tengah agar persennya terhadap volume akurat. Persen di sini adalah persen dari rentang kosong→penuh-aman yang dikalibrasi. Titik kosong/penuh juga bisa ditimpa runtime dari serial/MQTT (`cal empty` / `cal full` memakai pengukuran stabil terakhir, tersimpan di NVS); validasi jarak minimal antar-titik hanya **> 2 cm**, jadi toren kecil (mis. wadah 250 ml dengan tinggi belasan cm) tetap bisa dikalibrasi.
+**Kalibrasi** di `DEFAULT_CAL_POINTS` (`src/main.cpp`): pasangan (jarak sensor→air, persen level) terurut dari toren kosong ke penuh aman. Default dua titik `{120 cm, 0%}` → `{20 cm, 100%}`. Toren silinder cukup dua titik; toren mengerucut tambahkan titik tengah agar persennya terhadap volume akurat. Persen di sini adalah persen dari rentang kosong→penuh-aman yang dikalibrasi. Titik kosong/penuh juga bisa ditimpa runtime dari serial/MQTT (`cal empty` / `cal full` memakai pengukuran stabil terakhir; bentuk numerik `cal empty <cm>` / `cal full <cm>` memakai jarak hasil meteran langsung tanpa perlu kuras/isi toren — semuanya tersimpan di NVS, dan tersedia juga sebagai alat kalibrasi di UI dashboard); validasi jarak minimal antar-titik hanya **> 2 cm**, jadi toren kecil (mis. wadah 250 ml dengan tinggi belasan cm) tetap bisa dikalibrasi.
 
 ### Kapasitas & volume: 250 ml sampai 4000 L+
 
@@ -190,7 +190,7 @@ Serial monitor juga command shell:
 | `power` / `listrik` | tegangan input/baterai (bila divider terpasang) + suhu chip |
 | `time` | paksa sinkronisasi NTP sekarang |
 | `tank` / `tank <liter>` / `tank auto <diameterCm>` / `tank reset` | tampilkan kapasitas / atur kapasitas 0–100000 L / dari diameter 30–300 cm / reset ke 0 |
-| `cal` / `cal show` / `cal empty` / `cal full` / `cal reset` | tampilkan kalibrasi / titik aktif / simpan pengukuran stabil sebagai titik kosong/penuh / reset ke default |
+| `cal` / `cal show` / `cal empty [cm]` / `cal full [cm]` / `cal reset` | tampilkan kalibrasi / titik aktif / simpan pengukuran stabil — atau jarak meteran `<cm>` — sebagai titik kosong/penuh / reset ke default |
 | `volcal start <liter-ember>` / `volcal add` / `volcal done [full]` / `volcal show` / `volcal reset` | kalibrasi tuang jarak→liter (`add` menolak jarak yang tidak lebih kecil dari titik sebelumnya) |
 | `ota` | periksa & unduh firmware terbaru dari GitHub Releases |
 | `ping` / `ping <teks>` | log diagnostik / gema teks apa adanya dengan tag `PONG` ke log MQTT (tes jalur perintah) |

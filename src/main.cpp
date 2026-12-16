@@ -1740,7 +1740,7 @@ static void handleSerialCommand(char *line) {
   LOGI("CMD", "Perintah serial diterima: %s", line);
 
   if (strcmp(line, "help") == 0) {
-    LOGI("CMD", "Perintah: help | status | wifi [scan|status] | mqtt [status] | power/listrik | time | sensor [test] | tank [liter|auto <diameterCm>|reset] | cal [show|empty|full|reset] | volcal [start <liter>|add|done [full]|show|reset] | ota | ping [teks] | loglevel ERROR|WARN|INFO|DEBUG | realtime [on|off] | restart");
+    LOGI("CMD", "Perintah: help | status | wifi [scan|status] | mqtt [status] | power/listrik | time | sensor [test] | tank [liter|auto <diameterCm>|reset] | cal [show|empty [cm]|full [cm]|reset] | volcal [start <liter>|add|done [full]|show|reset] | ota | ping [teks] | loglevel ERROR|WARN|INFO|DEBUG | realtime [on|off] | restart");
   } else if (strcmp(line, "status") == 0) {
     logPeriodicDiagnostics();
     LOGI("CMD", "WiFi: %s ssid='%s' ip=%s rssi=%d | MQTT: %s %s:%d topik=%s state=%d | "
@@ -1904,30 +1904,49 @@ static void handleSerialCommand(char *line) {
         LOGI("CAL", "Titik %d: jarak %.1f cm -> level %.1f%%", i + 1,
              calPoints[i].distanceCm, calPoints[i].levelPercent);
       }
-    } else if (strcmp(line, "cal empty") == 0 || strcmp(line, "cal full") == 0) {
-      if (!hasStableDistance) {
-        LOGW("CAL", "Belum ada pengukuran stabil; jalankan 'sensor' dulu.");
-      } else if (strcmp(line, "cal empty") == 0) {
-        float prev = calPoints[0].distanceCm;
-        calPoints[0].distanceCm = stableDistanceCm;
-        if (calPointCount < 2 || calPoints[0].distanceCm <= calPoints[1].distanceCm + 2.0f) {
-          calPoints[0].distanceCm = prev;
+    } else if ((strncmp(line, "cal empty", 9) == 0 && (line[9] == '\0' || line[9] == ' ')) ||
+               (strncmp(line, "cal full", 8) == 0 && (line[8] == '\0' || line[8] == ' '))) {
+      // Dua bentuk: tanpa angka = tangkap jarak stabil saat ini (toren dikuras/
+      // diisi penuh dulu); dengan angka = jarak hasil meteran langsung, tanpa
+      // perlu menguras/mengisi toren.
+      const bool isEmpty = (strncmp(line, "cal empty", 9) == 0);
+      const char *suffix = line + (isEmpty ? 9 : 8);
+      float numericCm = -1.0f;
+      const bool hasNumeric = (suffix[0] == ' ' && sscanf(suffix + 1, "%f", &numericCm) == 1);
+      float targetCm;
+      const char *source;
+      if (hasNumeric) {
+        targetCm = numericCm;
+        source = "input manual";
+      } else if (hasStableDistance) {
+        targetCm = stableDistanceCm;
+        source = "pengukuran";
+      } else {
+        targetCm = -1.0f;
+        source = "";
+      }
+      if (targetCm < 0.0f) {
+        LOGW("CAL", "Belum ada pengukuran stabil; jalankan 'sensor' dulu, atau isi angka cm langsung (cal empty <cm>).");
+      } else if (isEmpty) {
+        if (targetCm < 5.0f || targetCm > 400.0f) {
+          LOGW("CAL", "Ditolak: jarak kosong harus 5..400 cm (diberikan %.1f cm).", targetCm);
+        } else if (calPointCount >= 2 && targetCm <= calPoints[1].distanceCm + 2.0f) {
           LOGW("CAL", "Ditolak: jarak kosong harus > titik penuh + 2 cm.");
         } else {
+          calPoints[0].distanceCm = targetCm;
           saveConfig();
-          LOGI("CAL", "Titik KOSONG disimpan dari pengukuran: %.1f cm", stableDistanceCm);
+          LOGI("CAL", "Titik KOSONG disimpan dari %s: %.1f cm", source, targetCm);
         }
       } else {
         int last = calPointCount - 1;
-        float prev = calPoints[last].distanceCm;
-        calPoints[last].distanceCm = stableDistanceCm;
-        if (calPointCount < 2 || stableDistanceCm < 2.0f ||
-            calPoints[0].distanceCm <= calPoints[last].distanceCm + 2.0f) {
-          calPoints[last].distanceCm = prev;
-          LOGW("CAL", "Ditolak: jarak penuh harus >= 2 cm dan < titik kosong - 2 cm.");
+        if (targetCm < 2.0f || targetCm > 395.0f) {
+          LOGW("CAL", "Ditolak: jarak penuh harus 2..395 cm (diberikan %.1f cm).", targetCm);
+        } else if (calPointCount >= 2 && calPoints[0].distanceCm <= targetCm + 2.0f) {
+          LOGW("CAL", "Ditolak: jarak penuh harus < titik kosong - 2 cm.");
         } else {
+          calPoints[last].distanceCm = targetCm;
           saveConfig();
-          LOGI("CAL", "Titik PENUH disimpan dari pengukuran: %.1f cm", stableDistanceCm);
+          LOGI("CAL", "Titik PENUH disimpan dari %s: %.1f cm", source, targetCm);
         }
       }
     } else if (strcmp(line, "cal reset") == 0) {
@@ -1935,7 +1954,7 @@ static void handleSerialCommand(char *line) {
       saveConfig();
       LOGI("CAL", "Kalibrasi di-reset ke default compile-time (%d titik).", calPointCount);
     } else {
-      LOGW("CMD", "Format: cal [show|empty|full|reset]");
+      LOGW("CMD", "Format: cal [show|empty [cm]|full [cm]|reset] — tanpa angka menangkap pengukuran saat ini.");
     }
   } else if (strcmp(line, "sensor") == 0 || strcmp(line, "sensor test") == 0) {
     if (strcmp(line, "sensor test") == 0) {
