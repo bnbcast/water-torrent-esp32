@@ -14,6 +14,8 @@ function nextSweepSetpoint(currentCm) {
 
 export default function UltrasonicTestPage({
   distanceCm = null,
+  measuredCm = null,
+  sensorView = null,
   levelPercent = null,
   sensorEmptyCm = 120,
   sensorFullCm = 20,
@@ -21,6 +23,7 @@ export default function UltrasonicTestPage({
   stale = false,
   quality = null,
   volumeLiter = null,
+  remainingLiter = null,
   tankCapacityLiters = null,
   diameterCm = null,
   tempC = null,
@@ -73,10 +76,11 @@ export default function UltrasonicTestPage({
     setSweeping((value) => !value);
   };
 
+  const liveSensorCm = Number.isFinite(measuredCm) ? measuredCm : distanceCm;
   const effectiveCm =
     mode === 'manual'
       ? manualCm
-      : waterDistanceCm({ levelPercent, distanceCm, sensorEmptyCm, sensorFullCm });
+      : waterDistanceCm({ levelPercent, distanceCm: liveSensorCm, sensorEmptyCm, sensorFullCm });
   const echoUs = echoTimeUs(effectiveCm, tempC);
   const echoText = echoUs == null ? '—' : `${Math.round(echoUs).toLocaleString('id-ID')} µs`;
   const tempText = Number.isFinite(tempC) ? `${tempC.toFixed(1).replace('.', ',')} °C` : null;
@@ -142,7 +146,7 @@ export default function UltrasonicTestPage({
       </div>
 
       <UltrasonicBench3D
-        distanceCm={distanceCm}
+        distanceCm={liveSensorCm}
         testDistanceCm={mode === 'manual' ? manualCm : null}
         levelPercent={levelPercent}
         sensorEmptyCm={sensorEmptyCm}
@@ -169,6 +173,8 @@ export default function UltrasonicTestPage({
 
       <HudCards
         distanceCm={effectiveCm}
+        measuredCm={mode === 'manual' ? effectiveCm : measuredCm}
+        sensorView={mode === 'manual' ? null : sensorView}
         levelPercent={mode === 'manual' ? null : levelPercent}
         sensorEmptyCm={sensorEmptyCm}
         sensorFullCm={sensorFullCm}
@@ -176,6 +182,7 @@ export default function UltrasonicTestPage({
         stale={mode === 'manual' ? false : stale}
         quality={mode === 'manual' ? null : quality}
         volumeLiter={mode === 'manual' ? null : volumeLiter}
+        remainingLiter={mode === 'manual' ? null : remainingLiter}
         tankCapacityLiters={mode === 'manual' ? null : tankCapacityLiters}
         diameterCm={mode === 'manual' ? null : diameterCm}
       />

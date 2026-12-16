@@ -6,12 +6,15 @@ import './threePages.css';
 export default function Tank3DPage({
   levelPercent = null,
   distanceCm = null,
+  measuredCm = null,
+  sensorView = null,
   sensorEmptyCm = 120,
   sensorFullCm = 20,
   valid = true,
   stale = false,
   quality = null,
   volumeLiter = null,
+  remainingLiter = null,
   tankCapacityLiters = null,
   diameterCm = null,
   heightCm = null,
@@ -76,6 +79,8 @@ export default function Tank3DPage({
 
       <HudCards
         distanceCm={distanceCm}
+        measuredCm={measuredCm}
+        sensorView={sensorView}
         levelPercent={levelPercent}
         sensorEmptyCm={sensorEmptyCm}
         sensorFullCm={sensorFullCm}
@@ -83,6 +88,7 @@ export default function Tank3DPage({
         stale={stale}
         quality={quality}
         volumeLiter={volumeLiter}
+        remainingLiter={remainingLiter}
         tankCapacityLiters={tankCapacityLiters}
         diameterCm={diameterCm}
       />

@@ -180,15 +180,15 @@ static const float AIR_TEMP_CELSIUS = 28.0f;
 static const float VIN_DIVIDER_RATIO = 2.0f;
 static const float VBAT_DIVIDER_RATIO = 3.0f;
 
-// Pipeline pengukuran HC-SR04 (robust): satu publish = satu burst ping.
-static const int PINGS_PER_BURST = 15;
-static const int DISCARD_FIRST_PINGS = 2;       // ping pemanasan, dibuang
-static const unsigned long PING_INTERVAL_MS = 60;  // minimum datasheet HC-SR04: burst ~1 dtk
-static const int MIN_VALID_SAMPLES = 5;         // kurang dari ini burst dianggap tidak valid
-static const float MIN_DISTANCE_CM = 2.0f;      // batas fisik HC-SR04
-static const float MAX_DISTANCE_CM = 400.0f;    // batas fisik HC-SR04
-static const float GATE_ABOVE_EMPTY_CM = 15.0f; // echo lebih jauh dari titik kosong = outlier
-static const float ABOVE_FULL_MARGIN_CM = 5.0f; // jarak stabil < titik penuh - ini = di atas titik penuh
+// Pipeline pengukuran HC-SR04 (robust & responsif ~0.5 dtk/burst seperti loop 500 ms,
+// namun tetap tahan noise lewat filter median+MAD 9 sampel).
+static const int PINGS_PER_BURST = 9;
+static const int DISCARD_FIRST_PINGS = 1;          // 1 ping pemanasan dibuang
+static const unsigned long PING_INTERVAL_MS = 45;  // >38 ms siklus penuh HC-SR04 (~450 ms/burst)
+static const int MIN_VALID_SAMPLES = 4;            // minimal 4/9 echo valid per burst
+static const float MIN_DISTANCE_CM = 2.0f;         // batas fisik HC-SR04 (mendukung gelas offset 2.3 cm)
+static const float MAX_DISTANCE_CM = 400.0f;       // batas fisik HC-SR04
+static const float ABOVE_FULL_MARGIN_CM = 5.0f;    // margin default untuk toren besar
 
 static const int TRIG_PIN = 13;
 static const int ECHO_PIN = 14;
@@ -216,7 +216,8 @@ struct AppConfig {
   String mqttTopic;
   String githubOwner;
   String githubRepo;
-  float tankCapacityLiters = 0.0f;  // 0 = volume tidak diestimasi
+  float tankCapacityLiters = 0.0f;  // 0 = estimasi otomatis dari geometri kalibrasi
+  bool autoCal = false;             // belajar otomatis batas kosong terdalam saat air surut
 
   bool useTls() const { return mqttPort == 8883; }
 };
@@ -470,6 +471,7 @@ static void loadConfig() {
     cfg.githubOwner = prefs.getString("gh_owner", cfg.githubOwner);
     cfg.githubRepo = prefs.getString("gh_repo", cfg.githubRepo);
     cfg.tankCapacityLiters = prefs.getFloat("tank_liters", cfg.tankCapacityLiters);
+    cfg.autoCal = prefs.getBool("auto_cal", cfg.autoCal);
     float savedCalEmpty = prefs.getFloat("cal_empty", NAN);
     float savedCalFull = prefs.getFloat("cal_full", NAN);
     volBucketLiters = prefs.getFloat("vol_bucket", 20.0f);
@@ -537,6 +539,7 @@ static void saveConfig() {
     prefs.putString("gh_owner", cfg.githubOwner);
     prefs.putString("gh_repo", cfg.githubRepo);
     prefs.putFloat("tank_liters", cfg.tankCapacityLiters);
+    prefs.putBool("auto_cal", cfg.autoCal);
     prefs.putFloat("cal_empty", calPoints[0].distanceCm);
     prefs.putFloat("cal_full", calPoints[calPointCount - 1].distanceCm);
     prefs.end();
@@ -799,7 +802,10 @@ struct Measurement {
   int totalSamples = 0;
   int inlierSamples = 0;
   int rejectedSamples = 0;
-  int qualityScore = 0;  // 0..100
+  int skyTimeouts = 0;     // ping tanpa pantulan > 400 cm (langit / ruang terbuka)
+  int nearBlindCount = 0;  // ping < 2 cm (menempel / zona buta)
+  int noPulseCount = 0;    // pin ECHO tidak berdenyut / nyangkut (kabel/sensor)
+  int qualityScore = 0;    // 0..100
   const char *quality = "no-echo";
   bool stepRejected = false;       // kandidat valid tapi ditahan estimator (lonjakan)
   bool suspectShiftAccepted = false;
@@ -825,7 +831,10 @@ static bool lastPublishedValid = false;
 static bool lastPublishedStale = false;
 static float lastPublishedLevelPct = NAN;
 static float lastPublishedDistanceCm = NAN;
+static const char *lastPublishedSensorView = "";
+static const char *lastPublishedFlowState = "";
 static unsigned long lastPublishedMs = 0;
+static bool immediateMeasureRequested = false;
 
 // Freeze detector: kandidat identik berulang-ulang = sensor/macut mencurigakan.
 static bool hasPrevCandidate = false;
@@ -883,13 +892,305 @@ static void updateCrashBlackbox(const char *lastCmd) {
   gCrashBox.lastCmd[sizeof(gCrashBox.lastCmd) - 1] = '\0';
 }
 
-// Estimator level stabil (jarak sensor->permukaan dalam cm).
-// hasStableDistance & stableDistanceCm dideklarasikan sebelum crash blackbox di atas.
+// Estimator level air terkunci & klasifikasi target pintar (air vs tembok vs langit vs objek).
+// hasStableDistance & stableDistanceCm menyimpan permukaan AIR terakhir yang valid
+// (tidak pernah ditimpa pantulan tembok/tangan saat sensor bergeser/tutup dibuka).
 static bool hasPendingDistance = false;
 static float pendingDistanceCm = NAN;
 static int pendingConfirmations = 0;
 static unsigned long lastBurstMs = 0;
 static unsigned long lastGoodMs = 0;
+
+static bool hasLastMeasured = false;
+static float lastMeasuredCm = NAN;
+static unsigned long lastMeasuredMs = 0;
+static bool wasPointingAway = false;
+static bool nonWaterIndoorTarget = false;
+static float nonWaterAnchorCm = NAN;
+static int nonWaterSteadyBursts = 0;
+static int autoCalEmptyConfirm = 0;
+static const char *gCurrentSensorView = "menunggu";
+
+struct ShadowSample {
+  unsigned long tMs;
+  float distCm;
+};
+static constexpr int SHADOW_CAP = 8;
+static ShadowSample gShadowWin[SHADOW_CAP];
+static int gShadowCount = 0;
+
+static void resetShadowWindow() {
+  gShadowCount = 0;
+}
+
+static void pushShadowSample(unsigned long tMs, float distCm) {
+  if (gShadowCount < SHADOW_CAP) {
+    gShadowWin[gShadowCount++] = {tMs, distCm};
+  } else {
+    memmove(&gShadowWin[0], &gShadowWin[1], sizeof(ShadowSample) * (SHADOW_CAP - 1));
+    gShadowWin[SHADOW_CAP - 1] = {tMs, distCm};
+  }
+}
+
+// Deteksi apakah target diam/lompat di dalam rentang toren mulai bergerak halus
+// layaknya permukaan air yang sedang diisi atau dipakai (0.25..65 cm/mnt).
+static bool shadowWindowLooksLikeWaterFlow() {
+  if (gShadowCount < 4) return false;
+  const unsigned long t0 = gShadowWin[0].tMs;
+  const float spanSec = (float)(gShadowWin[gShadowCount - 1].tMs - t0) / 1000.0f;
+  if (spanSec < 4.5f) return false;
+
+  int risingSteps = 0;
+  int fallingSteps = 0;
+  for (int i = 1; i < gShadowCount; i++) {
+    float step = gShadowWin[i].distCm - gShadowWin[i - 1].distCm;
+    if (fabsf(step) > 3.0f) return false;  // gerakan patah/tangan, bukan muka air
+    if (step < -0.05f) risingSteps++;       // jarak mengecil = air naik
+    else if (step > 0.05f) fallingSteps++;  // jarak membesar = air turun
+  }
+  const float netChangeCm = gShadowWin[0].distCm - gShadowWin[gShadowCount - 1].distCm;
+  if (fabsf(netChangeCm) < 0.65f) return false;
+  if (netChangeCm > 0.0f && fallingSteps > 1) return false;
+  if (netChangeCm < 0.0f && risingSteps > 1) return false;
+
+  // Regresi linier OLS untuk kemiringan (cm/menit) bebas jitter.
+  float sumX = 0.0f, sumY = 0.0f;
+  const float d0 = gShadowWin[0].distCm;
+  for (int i = 0; i < gShadowCount; i++) {
+    sumX += (float)(gShadowWin[i].tMs - t0) / 1000.0f;
+    sumY += (d0 - gShadowWin[i].distCm);
+  }
+  const float meanX = sumX / (float)gShadowCount;
+  const float meanY = sumY / (float)gShadowCount;
+  float num = 0.0f, den = 0.0f;
+  for (int i = 0; i < gShadowCount; i++) {
+    float dx = ((float)(gShadowWin[i].tMs - t0) / 1000.0f) - meanX;
+    float dy = (d0 - gShadowWin[i].distCm) - meanY;
+    num += dx * dy;
+    den += dx * dx;
+  }
+  if (den < 0.01f) return false;
+  const float rateCmPerMin = fabsf((num / den) * 60.0f);
+  return rateCmPerMin >= 0.25f && rateCmPerMin <= 65.0f;
+}
+
+// ------------------------- Mesin Perhitungan Otomatis Air & Sesi Isi/Pakai -------------------------
+
+enum class FlowState : uint8_t { STABLE = 0, FILLING = 1, DRAINING = 2 };
+
+struct FlowSample {
+  unsigned long tMs;
+  float heightCm;
+  float liters;
+  float pct;
+};
+static constexpr int FLOW_WIN_CAP = 24;
+static FlowSample gFlowBuf[FLOW_WIN_CAP];
+static int gFlowHead = 0;
+static int gFlowCount = 0;
+
+static FlowState gFlowState = FlowState::STABLE;
+static float gFlowRateCmMin = 0.0f;
+static float gFlowRateLMin = 0.0f;
+static bool gSessionHasData = false;
+static const char *gSessionType = "stabil";  // "mengisi" | "berkurang" | "stabil"
+static unsigned long gSessionStartMs = 0;
+static unsigned long gSessionLastProgressMs = 0;
+static unsigned long gSessionDurationSec = 0;
+static float gSessionStartHeightCm = 0.0f;
+static float gSessionStartLiters = 0.0f;
+static float gSessionStartPct = 0.0f;
+static float gSessionExtremeHeightCm = 0.0f;
+static float gSessionDeltaCm = 0.0f;
+static float gSessionDeltaLiter = 0.0f;
+static float gSessionDeltaPct = 0.0f;
+
+static const char *flowStateToString(FlowState st) {
+  switch (st) {
+    case FlowState::FILLING:  return "mengisi";
+    case FlowState::DRAINING: return "berkurang";
+    default:                  return "stabil";
+  }
+}
+
+static void resetFlowTracking(bool clearSessionSummary) {
+  gFlowHead = 0;
+  gFlowCount = 0;
+  gFlowState = FlowState::STABLE;
+  gFlowRateCmMin = 0.0f;
+  gFlowRateLMin = 0.0f;
+  if (clearSessionSummary) {
+    gSessionHasData = false;
+    gSessionType = "stabil";
+    gSessionStartMs = 0;
+    gSessionLastProgressMs = 0;
+    gSessionDurationSec = 0;
+    gSessionDeltaCm = 0.0f;
+    gSessionDeltaLiter = 0.0f;
+    gSessionDeltaPct = 0.0f;
+  }
+}
+
+static float estimateAutoCapacityLiters(float emptyCm, float fullCm) {
+  const float spanCm = emptyCm - fullCm;
+  if (emptyCm <= 0.0f || spanCm <= 1.0f) return 0.0f;
+  // Proporsi silinder standar toren rumah tangga (300L..1550L) & wadah uji (ember 20L):
+  // diameter efektif ≈ 0.84 * tinggi dasar dari tutup.
+  const float diameterCm = 0.84f * emptyCm;
+  const float radiusCm = 0.5f * diameterCm;
+  return 3.14159265f * radiusCm * radiusCm * spanCm / 1000.0f;
+}
+
+static float getEffectiveCapacityLiters(const char *&outSource) {
+  if (volPointCount >= 2 && cfg.tankCapacityLiters <= 0.0f) {
+    outSource = "tabel";
+    return volPoints[volPointCount - 1].liters;
+  }
+  if (cfg.tankCapacityLiters > 0.0f) {
+    outSource = "manual";
+    return cfg.tankCapacityLiters;
+  }
+  outSource = "otomatis";
+  return estimateAutoCapacityLiters(calPoints[0].distanceCm, calPoints[calPointCount - 1].distanceCm);
+}
+
+static float computeFilledLitersForDistance(float distanceCm, float effectiveCapLiters) {
+  const float tableLiters = volumeForDistance(distanceCm);
+  if (!isnan(tableLiters)) return tableLiters;
+  if (effectiveCapLiters <= 0.0f) return NAN;
+  const float pct = clampPercent(levelPercentForDistance(distanceCm));
+  return (pct / 100.0f) * effectiveCapLiters;
+}
+
+static const FlowSample &flowSampleAt(int idxFromOldest) {
+  const int start = (gFlowCount < FLOW_WIN_CAP) ? 0 : gFlowHead;
+  return gFlowBuf[(start + idxFromOldest) % FLOW_WIN_CAP];
+}
+
+static void updateFlowAndSession(unsigned long nowMs, float heightCm, float levelPct, float filledLiters) {
+  if (isnan(heightCm) || isnan(levelPct) || isnan(filledLiters)) return;
+
+  if (gFlowCount > 0) {
+    const FlowSample &newest = flowSampleAt(gFlowCount - 1);
+    if (nowMs - newest.tMs < 1100UL) return;
+  }
+
+  gFlowBuf[gFlowHead] = {nowMs, heightCm, filledLiters, levelPct};
+  gFlowHead = (gFlowHead + 1) % FLOW_WIN_CAP;
+  if (gFlowCount < FLOW_WIN_CAP) gFlowCount++;
+
+  // Ambil sampel dalam jendela 45 detik terakhir untuk kemiringan regresi linier.
+  int firstIdx = 0;
+  while (firstIdx < gFlowCount - 1 && (nowMs - flowSampleAt(firstIdx).tMs) > 45000UL) {
+    firstIdx++;
+  }
+  const int winN = gFlowCount - firstIdx;
+  gFlowRateCmMin = 0.0f;
+  gFlowRateLMin = 0.0f;
+  float netDh = 0.0f;
+
+  if (winN >= 4) {
+    const FlowSample &base = flowSampleAt(firstIdx);
+    const FlowSample &last = flowSampleAt(gFlowCount - 1);
+    const float spanSec = (float)(last.tMs - base.tMs) / 1000.0f;
+    netDh = last.heightCm - base.heightCm;
+    if (spanSec >= 5.0f) {
+      float sumT = 0.0f, sumH = 0.0f, sumL = 0.0f;
+      for (int i = firstIdx; i < gFlowCount; i++) {
+        const FlowSample &s = flowSampleAt(i);
+        sumT += (float)(s.tMs - base.tMs) / 1000.0f;
+        sumH += (s.heightCm - base.heightCm);
+        sumL += (s.liters - base.liters);
+      }
+      const float meanT = sumT / (float)winN;
+      const float meanH = sumH / (float)winN;
+      const float meanL = sumL / (float)winN;
+      float numH = 0.0f, numL = 0.0f, den = 0.0f;
+      for (int i = firstIdx; i < gFlowCount; i++) {
+        const FlowSample &s = flowSampleAt(i);
+        const float dt = ((float)(s.tMs - base.tMs) / 1000.0f) - meanT;
+        numH += dt * ((s.heightCm - base.heightCm) - meanH);
+        numL += dt * ((s.liters - base.liters) - meanL);
+        den += dt * dt;
+      }
+      if (den > 0.01f) {
+        gFlowRateCmMin = (numH / den) * 60.0f;
+        gFlowRateLMin = (numL / den) * 60.0f;
+      }
+    }
+  }
+
+  auto startNewSession = [&](FlowState nextState) {
+    int anchorIdx = firstIdx;
+    for (int i = firstIdx + 1; i < gFlowCount; i++) {
+      if (nextState == FlowState::FILLING &&
+          flowSampleAt(i).heightCm < flowSampleAt(anchorIdx).heightCm) {
+        anchorIdx = i;
+      } else if (nextState == FlowState::DRAINING &&
+                 flowSampleAt(i).heightCm > flowSampleAt(anchorIdx).heightCm) {
+        anchorIdx = i;
+      }
+    }
+    const FlowSample &anchor = flowSampleAt(anchorIdx);
+    gFlowState = nextState;
+    gSessionHasData = true;
+    gSessionType = flowStateToString(nextState);
+    gSessionStartMs = anchor.tMs;
+    gSessionLastProgressMs = nowMs;
+    gSessionStartHeightCm = anchor.heightCm;
+    gSessionStartLiters = anchor.liters;
+    gSessionStartPct = anchor.pct;
+    gSessionExtremeHeightCm = heightCm;
+    gSessionDeltaCm = heightCm - anchor.heightCm;
+    gSessionDeltaLiter = filledLiters - anchor.liters;
+    gSessionDeltaPct = levelPct - anchor.pct;
+    gSessionDurationSec = (nowMs >= anchor.tMs) ? ((nowMs - anchor.tMs) / 1000UL) : 0UL;
+    LOGI("FLOW", "Sesi %s dimulai dari %.1f%% (%.1f L) | laju %+.2f cm/mnt (%+.1f L/mnt)",
+         gSessionType, gSessionStartPct, gSessionStartLiters, gFlowRateCmMin, gFlowRateLMin);
+  };
+
+  if (gFlowState == FlowState::STABLE) {
+    if (gFlowRateCmMin >= 0.30f && netDh >= 0.55f) {
+      startNewSession(FlowState::FILLING);
+    } else if (gFlowRateCmMin <= -0.30f && netDh <= -0.55f) {
+      startNewSession(FlowState::DRAINING);
+    }
+  } else if (gFlowState == FlowState::FILLING) {
+    if (heightCm > gSessionExtremeHeightCm + 0.15f) {
+      gSessionExtremeHeightCm = heightCm;
+      gSessionLastProgressMs = nowMs;
+    }
+    gSessionDeltaCm = fmaxf(0.0f, heightCm - gSessionStartHeightCm);
+    gSessionDeltaLiter = fmaxf(0.0f, filledLiters - gSessionStartLiters);
+    gSessionDeltaPct = fmaxf(0.0f, levelPct - gSessionStartPct);
+    gSessionDurationSec = (nowMs >= gSessionStartMs) ? ((nowMs - gSessionStartMs) / 1000UL) : 0UL;
+
+    if (gFlowRateCmMin <= -0.35f && netDh <= -0.60f) {
+      startNewSession(FlowState::DRAINING);
+    } else if (gFlowRateCmMin < 0.12f && (nowMs - gSessionLastProgressMs) >= 25000UL) {
+      LOGI("FLOW", "Pengisian selesai: naik +%.1f cm (+%.1f L, +%.1f%%) -> sekarang %.1f%% (%.1f L).",
+           gSessionDeltaCm, gSessionDeltaLiter, gSessionDeltaPct, levelPct, filledLiters);
+      gFlowState = FlowState::STABLE;
+    }
+  } else if (gFlowState == FlowState::DRAINING) {
+    if (heightCm < gSessionExtremeHeightCm - 0.15f) {
+      gSessionExtremeHeightCm = heightCm;
+      gSessionLastProgressMs = nowMs;
+    }
+    gSessionDeltaCm = fminf(0.0f, heightCm - gSessionStartHeightCm);
+    gSessionDeltaLiter = fminf(0.0f, filledLiters - gSessionStartLiters);
+    gSessionDeltaPct = fminf(0.0f, levelPct - gSessionStartPct);
+    gSessionDurationSec = (nowMs >= gSessionStartMs) ? ((nowMs - gSessionStartMs) / 1000UL) : 0UL;
+
+    if (gFlowRateCmMin >= 0.35f && netDh >= 0.60f) {
+      startNewSession(FlowState::FILLING);
+    } else if (gFlowRateCmMin > -0.12f && (nowMs - gSessionLastProgressMs) >= 25000UL) {
+      LOGI("FLOW", "Pemakaian air berhenti: turun %.1f cm (%.1f L, %.1f%%) -> sekarang %.1f%% (%.1f L).",
+           gSessionDeltaCm, gSessionDeltaLiter, gSessionDeltaPct, levelPct, filledLiters);
+      gFlowState = FlowState::STABLE;
+    }
+  }
+}
 
 static float soundSpeedCmPerUs() {
   // Kecepatan suara di udara kering: 331,3 + 0,606 * T (m/s), dibagi 20000
@@ -905,8 +1206,23 @@ static int readVoltageMv(int pin, float dividerRatio) {
   return (int)(mv * dividerRatio + 0.5f);
 }
 
-static bool pingOnce(float &distanceCm) {
-  if (digitalRead(ECHO_PIN) == HIGH) return false;  // echo nyangkut / noise sebelum trigger
+enum class PingStatus : uint8_t {
+  OK = 0,           // Echo fisik valid 2..400 cm
+  SKY_TIMEOUT = 1,  // Sensor berdenyut normal, tapi tidak ada pantulan s.d. 400 cm (langit/ruang kosong)
+  NEAR_BLIND = 2,   // Pantulan < 2 cm (menempel muka sensor / zona buta)
+  NO_PULSE = 3,     // Pin ECHO nyangkut HIGH atau tidak pernah naik setelah TRIG (kabel/sensor)
+};
+
+// Ping fisik penuh 2..400 cm TANPA pemotongan kalibrasi agar firmware selalu
+// tahu jarak nyata ke tembok jauh, objek dekat, air, maupun langit terbuka.
+static PingStatus pingRawOnce(float &distanceCm) {
+  if (digitalRead(ECHO_PIN) == HIGH) {
+    unsigned long clearStart = micros();
+    while (digitalRead(ECHO_PIN) == HIGH && (micros() - clearStart) < 12000UL) {
+      delayMicroseconds(25);
+    }
+    if (digitalRead(ECHO_PIN) == HIGH) return PingStatus::NO_PULSE;
+  }
 
   digitalWrite(TRIG_PIN, LOW);
   delayMicroseconds(2);
@@ -914,14 +1230,32 @@ static bool pingOnce(float &distanceCm) {
   delayMicroseconds(10);
   digitalWrite(TRIG_PIN, LOW);
 
-  unsigned long duration = pulseIn(ECHO_PIN, HIGH, PING_TIMEOUT_US);
-  if (duration == 0) return false;  // timeout: tidak ada echo
+  unsigned long waitRiseStart = micros();
+  while (digitalRead(ECHO_PIN) == LOW) {
+    if ((micros() - waitRiseStart) >= 3000UL) {
+      return PingStatus::NO_PULSE;
+    }
+  }
 
+  unsigned long pulseStart = micros();
+  while (digitalRead(ECHO_PIN) == HIGH) {
+    if ((micros() - pulseStart) >= PING_TIMEOUT_US) {
+      // HC-SR04 menahan ECHO ~36 ms saat menghadap langit/ruang terbuka > 4 m.
+      // Tunggu sisa pulsa turun supaya ping berikutnya tidak bertabrakan.
+      unsigned long tailStart = micros();
+      while (digitalRead(ECHO_PIN) == HIGH && (micros() - tailStart) < 18000UL) {
+        delayMicroseconds(30);
+      }
+      return PingStatus::SKY_TIMEOUT;
+    }
+  }
+
+  unsigned long duration = micros() - pulseStart;
   float d = (float)duration * soundSpeedCmPerUs();
-  if (d < MIN_DISTANCE_CM || d > MAX_DISTANCE_CM) return false;
-  if (d > calPoints[0].distanceCm + GATE_ABOVE_EMPTY_CM) return false;
+  if (d < MIN_DISTANCE_CM) return PingStatus::NEAR_BLIND;
+  if (d > MAX_DISTANCE_CM) return PingStatus::SKY_TIMEOUT;
   distanceCm = d;
-  return true;
+  return PingStatus::OK;
 }
 
 static void sortFloats(float *a, int n) {
@@ -941,32 +1275,6 @@ static float medianOfSorted(const float *sorted, int n) {
   return (n % 2 == 1) ? sorted[n / 2] : 0.5f * (sorted[n / 2 - 1] + sorted[n / 2]);
 }
 
-// Ping mentah TANPA gate kalibrasi, khusus saat burst invalid: membedakan
-// "tidak ada pantulan sama sekali" (no-echo) dari "pantulan datang dari
-// target yang lebih jauh dari dasar toren" (sensor tidak sedang menghadap
-// air). Mengembalikan median jarak mentah, NAN bila semua ping timeout.
-static float probeRawDistanceCm() {
-  float samples[5];
-  int n = 0;
-  for (int i = 0; i < 7 && n < 5; i++) {
-    if (digitalRead(ECHO_PIN) == HIGH) { delay(PING_INTERVAL_MS); continue; }
-    digitalWrite(TRIG_PIN, LOW);
-    delayMicroseconds(2);
-    digitalWrite(TRIG_PIN, HIGH);
-    delayMicroseconds(10);
-    digitalWrite(TRIG_PIN, LOW);
-    unsigned long duration = pulseIn(ECHO_PIN, HIGH, PING_TIMEOUT_US);
-    if (duration > 0) {
-      float d = (float)duration * soundSpeedCmPerUs();
-      if (d >= MIN_DISTANCE_CM && d <= MAX_DISTANCE_CM) samples[n++] = d;
-    }
-    delay(PING_INTERVAL_MS);
-  }
-  if (n == 0) return NAN;
-  sortFloats(samples, n);
-  return medianOfSorted(samples, n);
-}
-
 static Measurement measureBurst() {
   Measurement m;
   diagTotalBursts++;
@@ -976,25 +1284,33 @@ static Measurement measureBurst() {
   const int attempts = PINGS_PER_BURST + DISCARD_FIRST_PINGS;
 
   for (int i = 0; i < attempts; i++) {
+    unsigned long pingStartMs = millis();
     float d = NAN;
-    bool ok = pingOnce(d);
+    PingStatus st = pingRawOnce(d);
     diagTotalSamples++;
     if (i >= DISCARD_FIRST_PINGS) {
       m.totalSamples++;
-      if (ok && valid < PINGS_PER_BURST) {
+      if (st == PingStatus::OK && valid < PINGS_PER_BURST) {
         samples[valid++] = d;
       } else {
         m.rejectedSamples++;
+        if (st == PingStatus::SKY_TIMEOUT) m.skyTimeouts++;
+        else if (st == PingStatus::NEAR_BLIND) m.nearBlindCount++;
+        else if (st == PingStatus::NO_PULSE) m.noPulseCount++;
       }
     }
-    delay(PING_INTERVAL_MS);
+    unsigned long tookMs = millis() - pingStartMs;
+    if (tookMs < PING_INTERVAL_MS) {
+      delay(PING_INTERVAL_MS - tookMs);
+    }
   }
 
   m.validSamples = valid;
   if (valid < MIN_VALID_SAMPLES) {
     m.valid = false;
-    m.quality = "no-echo";
-    // Burst terlalu miskin data untuk diolah lebih jauh.
+    m.quality = (m.noPulseCount > m.totalSamples / 2) ? "sensor-fault"
+                : (m.nearBlindCount >= 4)             ? "blind-zone"
+                                                      : "no-echo";
     diagRejectedSamples += (uint32_t)m.rejectedSamples;
     diagInvalidBursts++;
     consecutiveInvalidBursts++;
@@ -1013,22 +1329,22 @@ static Measurement measureBurst() {
   float mad = medianOfSorted(deviations, valid);
   float sigma = 1.4826f * mad;  // estimasi stddev robust dari MAD
 
-  // Pilih sampel inlier. Bila ada level stabil, utamakan sampel yang dekat dengan
-  // level itu (tracking gate) supaya echo dinding yang konstan tidak menarik hasil;
-  // bila tidak cukup sampel di gate, jatuh ke outlier rejection global berbasis MAD.
+  // Pilih sampel inlier. Saat mengunci permukaan air, utamakan sampel di dekat
+  // permukaan air itu supaya pantulan samping dinding toren tidak menarik rata-rata;
+  // bila target memang berpindah (mis. diarahkan ke tembok), jatuh ke MAD global.
   float selected[PINGS_PER_BURST];
   int selectedCount = 0;
 
-  if (hasStableDistance) {
+  if (hasStableDistance && !nonWaterIndoorTarget && !wasPointingAway) {
     float dtSec = (lastBurstMs == 0) ? 6.0f : (float)(millis() - lastBurstMs) / 1000.0f;
-    float gate = 3.0f + 1.0f * dtSec;  // level nyata bergerak pelan; gate 4..15 cm
+    float gate = 3.0f + 1.0f * dtSec;
     if (gate < 4.0f) gate = 4.0f;
     if (gate > 15.0f) gate = 15.0f;
     for (int i = 0; i < valid; i++) {
       if (fabsf(samples[i] - stableDistanceCm) <= gate) selected[selectedCount++] = samples[i];
     }
     if (selectedCount < MIN_VALID_SAMPLES || selectedCount * 5 < valid * 2) {
-      selectedCount = 0;  // gate terlalu sempit / level memang berubah: pakai jalur global
+      selectedCount = 0;
     }
   }
 
@@ -1041,11 +1357,10 @@ static Measurement measureBurst() {
       }
       if (selectedCount < MIN_VALID_SAMPLES || selectedCount * 2 < valid) {
         selectedCount = 0;
-        threshold *= 2.0f;  // gelombang besar: longgarkan daripada membuang semua data
+        threshold *= 2.0f;
       }
     }
     if (selectedCount == 0) {
-      // Jalan terakhir: pakai median apa adanya (burst tetap informatif, quality akan jelek).
       selected[0] = median;
       selectedCount = 1;
     }
@@ -1069,7 +1384,6 @@ static Measurement measureBurst() {
   m.rejectedSamples += (valid - selectedCount);
   diagRejectedSamples += (uint32_t)m.rejectedSamples;
 
-  // Skor kualitas: rasio sampel valid, rasio inlier, dan sebaran (gelombang).
   float validRatio = (float)valid / (float)PINGS_PER_BURST;
   float inlierRatio = (float)selectedCount / (float)PINGS_PER_BURST;
   float score = 100.0f;
@@ -1090,89 +1404,264 @@ static Measurement measureBurst() {
   return m;
 }
 
-// Self-test detail: 15 ping satu-satu dicatat (untuk diagnosa kabel/kondensasi).
+// Self-test detail: 15 ping fisik penuh (membedakan OK, langit >4m, zona buta, kabel putus).
 static void sensorSelfTest() {
-  LOGI("SENS", "=== Sensor self-test: 15 ping detail ===");
-  int ok = 0;
+  LOGI("SENS", "=== Sensor self-test: 15 ping detail (2..400 cm) ===");
+  int ok = 0, sky = 0, blind = 0, noPulse = 0;
   float sum = 0.0f;
   float minD = NAN;
   float maxD = NAN;
   for (int i = 0; i < 15; i++) {
     float d = NAN;
-    bool good = pingOnce(d);
-    if (good) {
+    PingStatus st = pingRawOnce(d);
+    if (st == PingStatus::OK) {
       ok++;
       sum += d;
       if (isnan(minD) || d < minD) minD = d;
       if (isnan(maxD) || d > maxD) maxD = d;
       LOGD("SENS", "  ping #%02d OK %.2f cm", i + 1, d);
+    } else if (st == PingStatus::SKY_TIMEOUT) {
+      sky++;
+      LOGD("SENS", "  ping #%02d LANGIT/terbuka (>400 cm, tanpa pantulan)", i + 1);
+    } else if (st == PingStatus::NEAR_BLIND) {
+      blind++;
+      LOGD("SENS", "  ping #%02d ZONA BUTA (<2 cm)", i + 1);
     } else {
-      LOGD("SENS", "  ping #%02d TIMEOUT/invalid", i + 1);
+      noPulse++;
+      LOGD("SENS", "  ping #%02d NO-PULSE (ECHO tidak berdenyut)", i + 1);
     }
     delay(PING_INTERVAL_MS);
   }
   if (ok > 0) {
-    LOGI("SENS", "Self-test selesai: %d/15 OK, rata-rata %.2f cm, rentang %.2f..%.2f cm, stabil-sekarang=%s",
-         ok, sum / ok, minD, maxD,
+    LOGI("SENS", "Self-test selesai: %d/15 OK, rata-rata %.2f cm (%.2f..%.2f cm) | target=%s | air-terkunci=%s",
+         ok, sum / ok, minD, maxD, gCurrentSensorView,
          hasStableDistance ? String(stableDistanceCm, 1).c_str() : "-");
+  } else if (sky > noPulse) {
+    LOGI("SENS", "Self-test: sensor sehat (ECHO aktif), menghadap LANGIT / ruang terbuka (%d/15 tanpa pantulan >4 m).", sky);
   } else {
-    LOGW("SENS", "Self-test GAGAL total: 0/15 echo. Cek VCC/TRIG/ECHO/GND dan divider ECHO.");
+    LOGW("SENS", "Self-test GAGAL: %d/15 tanpa denyut ECHO. Cek VCC 5V, GND, TRIG=GPIO%d, ECHO=GPIO%d (divider 1k/2k).",
+         noPulse, TRIG_PIN, ECHO_PIN);
   }
 }
 
-// Estimator: terima kandidat bila masuk akal secara fisis; lonjakan besar harus
-// terkonfirmasi 3 burst berurutan (mengabaikan serangga lewat / toren tersenggol,
-// tapi tetap bisa mengikuti bila sensor memang bergeser permanen).
-static bool updateStableEstimate(Measurement &m, unsigned long nowMs, float dtSec) {
-  if (!m.valid) return hasStableDistance;
+// Kunci pengukuran saat ini sebagai permukaan air (dipakai saat kalibrasi / perintah 'target lock').
+static void lockTargetAsWater(float distCm, bool resetSession) {
+  stableDistanceCm = distCm;
+  hasStableDistance = true;
+  hasPendingDistance = false;
+  pendingConfirmations = 0;
+  wasPointingAway = false;
+  nonWaterIndoorTarget = false;
+  nonWaterSteadyBursts = 0;
+  autoCalEmptyConfirm = 0;
+  resetShadowWindow();
+  lastGoodMs = millis();
+  if (resetSession) {
+    resetFlowTracking(true);
+  }
+}
 
+// Klasifikasikan target yang sedang diukur sensor:
+//   "air"           -> permukaan air normal di dalam toren/wadah
+//   "dasar-toren"   -> pantulan dasar wadah/toren saat kosong (level 0%)
+//   "di-atas-penuh" -> air melampaui garis penuh (toren luber, naik bertahap)
+//   "tembok"        -> tembok / lantai luar toren (> kosong) ATAU bidang padat diam hasil lompatan non-air
+//   "langit"        -> langit / ruang terbuka > 400 cm (sensor sehat, tanpa pantulan)
+//   "objek-dekat"   -> tangan / tutup / benda menghalangi di depan muka sensor
+//   "objek-lain"    -> objek bergerak / sensor sedang digeser / pantulan ganda ekstrem
+//   "kabel-error"   -> pin ECHO tidak merespons (kabel/tegangan 5V bermasalah)
+static const char *classifyTargetAndUpdateWater(Measurement &m, unsigned long nowMs, float dtSec) {
+  const float emptyCm = calPoints[0].distanceCm;
+  const float fullCm = calPoints[calPointCount - 1].distanceCm;
+
+  if (!m.valid) {
+    if (consecutiveInvalidBursts >= 2) {
+      wasPointingAway = true;
+    }
+    resetShadowWindow();
+    if (!hasStableDistance && consecutiveInvalidBursts < 2 && m.noPulseCount == 0) {
+      return "menunggu";
+    }
+    if (m.noPulseCount > m.totalSamples / 2) {
+      return "kabel-error";
+    }
+    if (m.nearBlindCount >= 4) {
+      return "objek-dekat";
+    }
+    return "langit";
+  }
+
+  const float d = m.candidateDistanceCm;
+  const bool hadPrevRaw = hasLastMeasured;
+  const float prevRaw = lastMeasuredCm;
+  const float rawStep = hadPrevRaw ? fabsf(d - prevRaw) : 0.0f;
+  lastMeasuredCm = d;
+  hasLastMeasured = true;
+  lastMeasuredMs = nowMs;
+
+  const float spanForGate = fmaxf(2.0f, emptyCm - fullCm);
+  const float emptyMarginCm = fminf(6.0f, fmaxf(1.5f, spanForGate * 0.15f));
+
+  // 1) Target lebih jauh dari dasar toren/wadah.
+  if (d > emptyCm + emptyMarginCm) {
+    // Bila autoCal aktif dan air memang surut bertahap sedikit di bawah emptyCm,
+    // izinkan perluasan titik kosong otomatis (maks +35% dari kalibrasi sekarang).
+    if (cfg.autoCal && hasStableDistance && !nonWaterIndoorTarget && !wasPointingAway &&
+        stableDistanceCm >= emptyCm - 5.0f && fabsf(d - stableDistanceCm) <= 4.5f &&
+        d <= emptyCm * 1.35f && d <= 390.0f) {
+      autoCalEmptyConfirm++;
+      if (autoCalEmptyConfirm >= 6) {
+        calPoints[0].distanceCm = d;
+        autoCalEmptyConfirm = 0;
+        saveConfig();
+        LOGI("CAL", "Auto-kalibrasi: titik kosong diperluas otomatis ke %.1f cm.", d);
+      }
+      stableDistanceCm = 0.6f * stableDistanceCm + 0.4f * d;
+      lastGoodMs = nowMs;
+      return "dasar-toren";
+    }
+    autoCalEmptyConfirm = 0;
+    wasPointingAway = true;
+    resetShadowWindow();
+    if (m.spreadCm > 3.2f || (hadPrevRaw && rawStep > 4.0f)) {
+      return "objek-lain";
+    }
+    return "tembok";
+  }
+
+  // 2) Target terlalu dekat dengan muka sensor (zona buta < 2 cm atau jauh di atas garis penuh).
+  // Margin proporsional agar wadah kecil/gelas (mis. tinggi 8.5 cm, penuh 2.3 cm) tetap terukur penuh!
+  const float spanCm = fmaxf(2.0f, emptyCm - fullCm);
+  const float aboveFullMargin = fminf(ABOVE_FULL_MARGIN_CM, fmaxf(1.2f, fminf(spanCm * 0.25f, fullCm - MIN_DISTANCE_CM)));
+  const float hardNearLimit = fmaxf(MIN_DISTANCE_CM, fullCm - aboveFullMargin);
+  if (d < hardNearLimit) {
+    // Hanya dianggap air luber bila sebelumnya sudah mengunci air di dekat garis penuh
+    // dan permukaannya naik bertahap (bukan tangan tiba-tiba masuk di depan sensor).
+    if (d >= MIN_DISTANCE_CM && hasStableDistance && !nonWaterIndoorTarget && !wasPointingAway &&
+        stableDistanceCm <= fullCm + fmaxf(2.0f, spanCm * 0.25f) && fabsf(d - stableDistanceCm) <= 4.0f) {
+      stableDistanceCm = 0.55f * stableDistanceCm + 0.45f * d;
+      lastGoodMs = nowMs;
+      return "di-atas-penuh";
+    }
+    wasPointingAway = true;
+    resetShadowWindow();
+    return "objek-dekat";
+  }
+
+  // 3) Target berada di dalam rentang kalibrasi [fullCm - margin, emptyCm + 6 cm].
+  // Batas perubahan muka air fisik maksimum per interval (air mengalir s.d. ~60 cm/mnt,
+  // tidak pernah melompat puluhan cm dalam 1-2 detik seperti saat mengarahkan sensor ke tembok).
+  float maxWaterStep = 1.2f * dtSec;
+  if (maxWaterStep < 4.5f) maxWaterStep = 4.5f;
+  if (maxWaterStep > 12.0f) maxWaterStep = 12.0f;
+
+  // Tutup toren dibuka lalu ditutup kembali ke permukaan air yang sama: langsung pulih ke air.
+  const float relockTolCm = fminf(4.5f, fmaxf(0.8f, spanCm * 0.12f));
+  if (hasStableDistance && fabsf(d - stableDistanceCm) <= relockTolCm) {
+    wasPointingAway = false;
+    nonWaterIndoorTarget = false;
+    hasPendingDistance = false;
+    pendingConfirmations = 0;
+    resetShadowWindow();
+  } else if (wasPointingAway) {
+    // Baru saja menghadap langit/tembok luar/halangan lalu diarahkan ke jarak baru:
+    // tandai sebagai target non-air sampai terbukti bergerak layaknya air atau dikunci.
+    nonWaterIndoorTarget = true;
+    wasPointingAway = false;
+    nonWaterAnchorCm = d;
+    nonWaterSteadyBursts = 1;
+    resetShadowWindow();
+  } else if (hasStableDistance && !nonWaterIndoorTarget && fabsf(d - stableDistanceCm) > maxWaterStep) {
+    // Lompatan mendadak saat sedang memantau air (mis. tangan lewat / sensor dipindah ke tembok).
+    if (hasPendingDistance && fabsf(d - pendingDistanceCm) <= 3.0f) {
+      pendingConfirmations++;
+    } else {
+      pendingDistanceCm = d;
+      hasPendingDistance = true;
+      pendingConfirmations = 1;
+    }
+    diagStepRejections++;
+    m.stepRejected = true;
+    if (pendingConfirmations >= 2) {
+      // Bertahan >=2 burst di posisi lompatan: bukan sekadar serangga lewat, melainkan
+      // sensor kini menghadap benda padat/tembok atau dipindah (level air lama tetap diamankan!).
+      nonWaterIndoorTarget = true;
+      nonWaterAnchorCm = d;
+      nonWaterSteadyBursts = pendingConfirmations;
+      diagSuspectedShifts++;
+      resetShadowWindow();
+      pushShadowSample(nowMs, d);
+    }
+    return "objek-lain";
+  }
+
+  if (nonWaterIndoorTarget) {
+    if ((hadPrevRaw && rawStep > 2.5f) || m.spreadCm > 3.2f) {
+      nonWaterAnchorCm = d;
+      nonWaterSteadyBursts = 0;
+      resetShadowWindow();
+      pushShadowSample(nowMs, d);
+      return "objek-lain";
+    }
+    if (isnan(nonWaterAnchorCm) || fabsf(d - nonWaterAnchorCm) > 2.5f) {
+      nonWaterAnchorCm = d;
+      nonWaterSteadyBursts = 1;
+    } else {
+      nonWaterSteadyBursts++;
+    }
+    pushShadowSample(nowMs, d);
+    if (shadowWindowLooksLikeWaterFlow()) {
+      LOGI("SENS", "Gerakan muka air halus terdeteksi pada %.1f cm — otomatis mengunci target sebagai AIR.", d);
+      lockTargetAsWater(d, false);
+    } else if (emptyCm <= 45.0f && nonWaterSteadyBursts >= 2 && m.spreadCm < 1.5f) {
+      // Wadah kecil/gelas (mis. MAX_HEIGHT 8.5 cm): tembok/meja sudah terfilter di >emptyCm,
+      // jadi target tenang yang kembali masuk ke rentang gelas langsung dikunci sebagai air.
+      lockTargetAsWater(d, false);
+    } else {
+      return (nonWaterSteadyBursts >= 3) ? "tembok" : "objek-lain";
+    }
+  }
+
+  // Pantulan ganda ekstrem (cone menabrak rusuk dinding / pelampung bergoyang liar tanpa aliran air).
+  if (m.spreadCm > 4.0f && gFlowState == FlowState::STABLE) {
+    return "objek-lain";
+  }
+
+  // Target terverifikasi sebagai permukaan air (atau dasar wadah kosong).
+  hasPendingDistance = false;
+  pendingConfirmations = 0;
   if (!hasStableDistance) {
-    stableDistanceCm = m.candidateDistanceCm;
+    stableDistanceCm = d;
     hasStableDistance = true;
-    hasPendingDistance = false;
-    pendingConfirmations = 0;
-    lastGoodMs = nowMs;
-    return true;
-  }
-
-  float diff = m.candidateDistanceCm - stableDistanceCm;
-  float maxPhysicalChange = 1.0f * dtSec;  // maks ~1 cm/detik perubahan muka air rumah tangga
-  if (maxPhysicalChange < 5.0f) maxPhysicalChange = 5.0f;
-
-  if (fabsf(diff) <= maxPhysicalChange) {
-    float alpha = (m.qualityScore >= 85) ? 0.75f : (m.qualityScore >= 65) ? 0.60f
-                  : (m.qualityScore >= 40) ? 0.45f
-                                            : 0.30f;
-    stableDistanceCm += alpha * diff;
-    hasPendingDistance = false;
-    pendingConfirmations = 0;
-    lastGoodMs = nowMs;
-    return true;
-  }
-
-  // Lonjakan mustahil untuk satu interval: tahan sampai terkonfirmasi.
-  if (hasPendingDistance && fabsf(m.candidateDistanceCm - pendingDistanceCm) <= 3.0f) {
-    pendingConfirmations++;
   } else {
-    pendingDistanceCm = m.candidateDistanceCm;
-    hasPendingDistance = true;
-    pendingConfirmations = 1;
+    float alpha = (m.qualityScore >= 85)   ? 0.75f
+                  : (m.qualityScore >= 65) ? 0.60f
+                  : (m.qualityScore >= 40) ? 0.45f
+                                           : 0.30f;
+    stableDistanceCm += alpha * (d - stableDistanceCm);
   }
-  diagStepRejections++;
+  lastGoodMs = nowMs;
 
-  if (pendingConfirmations >= 3) {
-    stableDistanceCm = m.candidateDistanceCm;
-    hasPendingDistance = false;
-    pendingConfirmations = 0;
-    diagSuspectedShifts++;
-    m.suspectShiftAccepted = true;
-    lastGoodMs = nowMs;
-    return true;
+  if (cfg.autoCal && stableDistanceCm > emptyCm + 1.2f && stableDistanceCm <= emptyCm * 1.35f) {
+    autoCalEmptyConfirm++;
+    if (autoCalEmptyConfirm >= 6) {
+      calPoints[0].distanceCm = stableDistanceCm;
+      autoCalEmptyConfirm = 0;
+      saveConfig();
+      LOGI("CAL", "Auto-kalibrasi: titik kosong diperbarui otomatis ke %.1f cm.", stableDistanceCm);
+    }
+  } else {
+    autoCalEmptyConfirm = 0;
   }
 
-  m.stepRejected = true;
-  m.quality = "jump-unconfirmed";
-  return false;
+  if (stableDistanceCm < hardNearLimit) {
+    return "di-atas-penuh";
+  }
+  const float floorBandCm = fminf(2.0f, fmaxf(0.4f, spanCm * 0.05f));
+  if (stableDistanceCm >= calPoints[0].distanceCm - floorBandCm) {
+    return "dasar-toren";
+  }
+  return "air";
 }
 
 static float levelPercentForDistance(float distanceCm) {
@@ -1495,19 +1984,18 @@ static void publishLevel() {
   float dtSec = (prevBurstMs == 0) ? 6.0f : (float)(burstEndMs - prevBurstMs) / 1000.0f;
   lastBurstMs = burstEndMs;
 
-  // Adaptif: muka air bergerak cepat -> publish 1 dtk, stabil -> 2 dtk.
-  const float prevStableCm = stableDistanceCm;
-  const bool movingFast = m.valid && hasStableDistance &&
-                          fabsf(m.candidateDistanceCm - prevStableCm) > 3.0f;
+  // Adaptif: muka air/target berubah cepat -> 1 dtk, normal -> 2 dtk.
+  const float refCm = hasLastMeasured ? lastMeasuredCm : stableDistanceCm;
+  const bool movingFast = m.valid && !isnan(refCm) && fabsf(m.candidateDistanceCm - refCm) > 2.0f;
   publishIntervalMs = movingFast ? 1000UL : PUBLISH_INTERVAL_MS;
 
-  // Freeze detector: kandidat hampir identik (& sebaran ~0) terlalu lama.
+  // Freeze detector: kandidat identik absolut berulang lama.
   if (m.valid) {
     if (hasPrevCandidate && fabsf(m.candidateDistanceCm - prevCandidateCm) < 0.05f &&
         m.spreadCm < 0.05f) {
       freezeCandidates++;
       if (freezeCandidates == 60) {
-        LOGW("SENS", "Sensor diduga frozen: kandidat sama %.2f cm selama 60 burst (~5 menit).",
+        LOGW("SENS", "Bacaan sangat kaku %.2f cm selama 60 burst (~2-5 menit).",
              m.candidateDistanceCm);
       }
     } else {
@@ -1517,103 +2005,151 @@ static void publishLevel() {
     hasPrevCandidate = true;
   }
 
-  bool fresh = updateStableEstimate(m, burstEndMs, dtSec);
+  const char *sensorView = classifyTargetAndUpdateWater(m, burstEndMs, dtSec);
+  gCurrentSensorView = sensorView;
+  const bool countingWater = (strcmp(sensorView, "air") == 0 ||
+                              strcmp(sensorView, "dasar-toren") == 0 ||
+                              strcmp(sensorView, "di-atas-penuh") == 0);
   const bool currentValid = m.valid && !m.stepRejected;
-  const bool stale = hasStableDistance && (!currentValid || (burstEndMs - lastGoodMs > 60000UL));
+  const bool stale = hasStableDistance && countingWater &&
+                     (!currentValid || (burstEndMs - lastGoodMs > 60000UL));
 
   if (!m.valid) {
     if (consecutiveInvalidBursts == 1 || (consecutiveInvalidBursts % 12) == 0) {
-      LOGW("SENS", "HC-SR04 no-echo: valid=%d/%d beruntun invalid=%lu (cek kabel TRIG/ECHO, kondensasi, toren kosong)",
-           m.validSamples, m.totalSamples, (unsigned long)consecutiveInvalidBursts);
+      if (strcmp(sensorView, "kabel-error") == 0) {
+        LOGW("SENS", "HC-SR04 tidak berdenyut: noPulse=%d/%d (cek kabel VCC 5V, GND, TRIG=GPIO%d, ECHO=GPIO%d)",
+             m.noPulseCount, m.totalSamples, TRIG_PIN, ECHO_PIN);
+      } else {
+        LOGI("SENS", "Sensor menghadap %s: echo valid=%d/%d langit=%d buta=%d",
+             sensorView, m.validSamples, m.totalSamples, m.skyTimeouts, m.nearBlindCount);
+      }
     }
   } else if (m.stepRejected) {
-    LOGW("SENS", "Lonjakan ditahan estimator: kandidat=%.1f cm vs stabil=%.1f cm (konfirmasi %d/3, spread=%.2f cm)",
+    LOGW("SENS", "Lompatan non-air terdeteksi: target=%.1f cm vs air-terkunci=%.1f cm (konfirmasi %d, spread=%.2f cm)",
          m.candidateDistanceCm, stableDistanceCm, pendingConfirmations, m.spreadCm);
-  } else if (m.suspectShiftAccepted) {
-    LOGW("SENS", "Pergeseran permanen diterima setelah 3x konfirmasi: jarak stabil=%.1f cm (cek dudukan sensor/kalibrasi)",
-         stableDistanceCm);
   }
 
-  LOGD("SENS", "burst valid=%d/%d inlier=%d rejected=%d kandidat=%.1fcm stabil=%s spread=%.2fcm quality=%s(%d) segar=%s",
-       m.validSamples, m.totalSamples, m.inlierSamples, m.rejectedSamples,
+  LOGD("SENS", "burst valid=%d/%d inlier=%d kandidat=%.1fcm air=%s target=%s spread=%.2fcm quality=%s(%d)",
+       m.validSamples, m.totalSamples, m.inlierSamples,
        m.valid ? m.candidateDistanceCm : NAN,
        hasStableDistance ? String(stableDistanceCm, 1).c_str() : "-",
-       m.valid ? m.spreadCm : NAN, m.quality, m.qualityScore, fresh ? "ya" : "tidak");
+       sensorView, m.valid ? m.spreadCm : NAN, m.quality, m.qualityScore);
 
-  // Klasifikasi pandangan sensor. Burst kandidat valid selalu dalam rentang
-  // toren karena pingOnce sudah tergate; burst invalid di-probe mentah:
-  // target melebihi dasar toren = "di-luar" (bukan air), tanpa pantulan =
-  // "no-echo". Level/tinggi/volume hanya dihitung saat pandangan "air".
-  const char *sensorView = "air";
-  float probeCm = NAN;
-  if (!m.valid) {
-    probeCm = probeRawDistanceCm();
-    if (isnan(probeCm)) {
-      sensorView = (!hasStableDistance && consecutiveInvalidBursts < 3) ? "menunggu" : "no-echo";
-    } else if (probeCm > calPoints[0].distanceCm + GATE_ABOVE_EMPTY_CM) {
-      sensorView = "di-luar";
-    } else {
-      sensorView = "no-echo";
-    }
-  } else if (hasStableDistance &&
-             stableDistanceCm < calPoints[calPointCount - 1].distanceCm - ABOVE_FULL_MARGIN_CM) {
-    // Target jauh lebih dekat dari garis penuh: permukaan di atas titik
-    // penuh (toren luber) atau ada objek asing di depan sensor (gelas,
-    // tangan, dinding dekat). Tetap diukur, tetapi ditandai jujur —
-    // bukan diam-diam ditampilkan sebagai 100% penuh.
-    sensorView = "di-atas-penuh";
-  }
-  const bool countingWater = (strcmp(sensorView, "air") == 0 || strcmp(sensorView, "di-atas-penuh") == 0);
   {
     static const char *lastSensorView = "";
     if (strcmp(sensorView, lastSensorView) != 0) {
-      if (strcmp(sensorView, "di-atas-penuh") == 0) {
-        LOGW("SENS", "Jarak %.1f cm di atas titik penuh %.0f cm — cek posisi sensor / objek di depan muka sensor.",
+      if (strcmp(sensorView, "air") == 0) {
+        LOGI("SENS", "Target: AIR TOREN (%.1f cm) — menghitung volume terisi & belum terisi.", stableDistanceCm);
+      } else if (strcmp(sensorView, "dasar-toren") == 0) {
+        LOGI("SENS", "Target: DASAR TOREN / WADAH KOSONG (%.1f cm) — air 0%%.", stableDistanceCm);
+      } else if (strcmp(sensorView, "di-atas-penuh") == 0) {
+        LOGW("SENS", "Target: AIR DI ATAS BATAS PENUH (%.1f cm < penuh %.0f cm).",
              stableDistanceCm, (double)calPoints[calPointCount - 1].distanceCm);
-      } else if (countingWater) {
-        LOGI("SENS", "Sensor menghadap air — menghitung level.");
-      } else if (strcmp(sensorView, "di-luar") == 0) {
-        LOGW("SENS", "Sensor TIDAK menghadap air: target %.1f cm melebihi dasar toren %.0f cm. Level tidak dihitung.",
-             probeCm, (double)calPoints[0].distanceCm);
-      } else if (strcmp(sensorView, "no-echo") == 0) {
-        LOGW("SENS", "Sensor tidak menerima echo sama sekali. Level tidak dihitung.");
+      } else if (strcmp(sensorView, "tembok") == 0) {
+        LOGW("SENS", "Target: TEMBOK / BIDANG PADAT (%.1f cm) — bukan permukaan air, level air dikunci.",
+             m.candidateDistanceCm);
+      } else if (strcmp(sensorView, "langit") == 0) {
+        LOGW("SENS", "Target: LANGIT / RUANG TERBUKA (>400 cm, tanpa pantulan) — level air tidak dihitung.");
+      } else if (strcmp(sensorView, "objek-dekat") == 0) {
+        LOGW("SENS", "Target: HALANGAN DEKAT (%s cm) — ada benda terlalu dekat di depan sensor.",
+             m.valid ? String(m.candidateDistanceCm, 1).c_str() : "<2");
+      } else if (strcmp(sensorView, "objek-lain") == 0) {
+        LOGW("SENS", "Target: OBJEK LAIN / BERGERAK (%.1f cm) — lompatan atau pantulan non-air.",
+             m.candidateDistanceCm);
+      } else if (strcmp(sensorView, "kabel-error") == 0) {
+        LOGE("SENS", "Sensor tidak merespons (pin ECHO tidak berdenyut). Cek kabel 5V/GND/TRIG/ECHO!");
       }
       lastSensorView = sensorView;
     }
   }
 
+  const char *capSource = "otomatis";
+  const float effCapLiters = getEffectiveCapacityLiters(capSource);
+  const float emptyCm = calPoints[0].distanceCm;
+  const float fullCm = calPoints[calPointCount - 1].distanceCm;
+
   char levelBuf[20] = "null";
+  char remPctBuf[20] = "null";
   char distBuf[20] = "null";
+  char measuredBuf[20] = "null";
   char heightBuf[20] = "null";
+  char remCmBuf[20] = "null";
   char spreadBuf[20] = "null";
-  char volBuf[20] = "null";
+  char volBuf[24] = "null";
+  char remVolBuf[24] = "null";
+  char lastPctBuf[20] = "null";
+  char lastVolBuf[24] = "null";
   char probeBuf[20] = "null";
+  char etaBuf[20] = "null";
+  char sessDeltaCmBuf[20] = "0.0";
+  char sessDeltaLBuf[24] = "0.000";
+  char sessDeltaPctBuf[20] = "0.0";
+  char sessStartPctBuf[20] = "null";
   char vinBuf[20] = "null";
   char vbatBuf[20] = "null";
   float levelPct = NAN;
+
   const int vinMv = readVoltageMv(VIN_SENSE_PIN, VIN_DIVIDER_RATIO);
   const int vbatMv = readVoltageMv(VBAT_SENSE_PIN, VBAT_DIVIDER_RATIO);
   if (vinMv > 0) snprintf(vinBuf, sizeof(vinBuf), "%d", vinMv);
   if (vbatMv > 0) snprintf(vbatBuf, sizeof(vbatBuf), "%d", vbatMv);
-  if (hasStableDistance && countingWater) {
-    float level = clampPercent(levelPercentForDistance(stableDistanceCm));
-    levelPct = level;
-    float height = calPoints[0].distanceCm - stableDistanceCm;
-    if (height < 0.0f) height = 0.0f;
-    snprintf(levelBuf, sizeof(levelBuf), "%.1f", level);
-    snprintf(distBuf, sizeof(distBuf), "%.1f", stableDistanceCm);
-    snprintf(heightBuf, sizeof(heightBuf), "%.1f", height);
-    float tableLiters = volumeForDistance(stableDistanceCm);
-    if (!isnan(tableLiters)) {
-      snprintf(volBuf, sizeof(volBuf), "%.3f", tableLiters);
-    } else if (cfg.tankCapacityLiters > 0.0f) {
-      snprintf(volBuf, sizeof(volBuf), "%.3f", (level / 100.0f) * cfg.tankCapacityLiters);
+  if (m.valid) {
+    snprintf(measuredBuf, sizeof(measuredBuf), "%.1f", m.candidateDistanceCm);
+    snprintf(spreadBuf, sizeof(spreadBuf), "%.2f", m.spreadCm);
+    if (!countingWater) {
+      snprintf(probeBuf, sizeof(probeBuf), "%.1f", m.candidateDistanceCm);
     }
   }
 
-  const char *levelState = "tidak-ada-data";
   if (hasStableDistance) {
-    levelState = (levelPct < 15.0f)    ? "kritis"
+    const float lockedPct = clampPercent(levelPercentForDistance(stableDistanceCm));
+    const float lockedVol = computeFilledLitersForDistance(stableDistanceCm, effCapLiters);
+    snprintf(lastPctBuf, sizeof(lastPctBuf), "%.1f", lockedPct);
+    if (!isnan(lockedVol)) snprintf(lastVolBuf, sizeof(lastVolBuf), "%.3f", lockedVol);
+  }
+
+  if (hasStableDistance && countingWater) {
+    float level = clampPercent(levelPercentForDistance(stableDistanceCm));
+    levelPct = level;
+    float remPct = fmaxf(0.0f, 100.0f - level);
+    float height = fmaxf(0.0f, emptyCm - stableDistanceCm);
+    float remCm = fmaxf(0.0f, stableDistanceCm - fullCm);
+    float filledLiters = computeFilledLitersForDistance(stableDistanceCm, effCapLiters);
+    float remLiters = (!isnan(filledLiters) && effCapLiters > 0.0f)
+                          ? fmaxf(0.0f, effCapLiters - filledLiters)
+                          : NAN;
+
+    updateFlowAndSession(burstEndMs, height, level, filledLiters);
+
+    snprintf(levelBuf, sizeof(levelBuf), "%.1f", level);
+    snprintf(remPctBuf, sizeof(remPctBuf), "%.1f", remPct);
+    snprintf(distBuf, sizeof(distBuf), "%.1f", stableDistanceCm);
+    snprintf(heightBuf, sizeof(heightBuf), "%.1f", height);
+    snprintf(remCmBuf, sizeof(remCmBuf), "%.1f", remCm);
+    if (!isnan(filledLiters)) snprintf(volBuf, sizeof(volBuf), "%.3f", filledLiters);
+    if (!isnan(remLiters)) snprintf(remVolBuf, sizeof(remVolBuf), "%.3f", remLiters);
+
+    if (gFlowState == FlowState::FILLING && gFlowRateCmMin > 0.12f && remCm > 0.05f) {
+      long etaS = (long)((remCm / gFlowRateCmMin) * 60.0f + 0.5f);
+      if (etaS > 0 && etaS <= 86400L) snprintf(etaBuf, sizeof(etaBuf), "%ld", etaS);
+    } else if (gFlowState == FlowState::DRAINING && gFlowRateCmMin < -0.12f && height > 0.05f) {
+      long etaS = (long)((height / (-gFlowRateCmMin)) * 60.0f + 0.5f);
+      if (etaS > 0 && etaS <= 86400L) snprintf(etaBuf, sizeof(etaBuf), "%ld", etaS);
+    }
+  }
+
+  if (gSessionHasData) {
+    snprintf(sessDeltaCmBuf, sizeof(sessDeltaCmBuf), "%.2f", gSessionDeltaCm);
+    snprintf(sessDeltaLBuf, sizeof(sessDeltaLBuf), "%.3f", gSessionDeltaLiter);
+    snprintf(sessDeltaPctBuf, sizeof(sessDeltaPctBuf), "%.1f", gSessionDeltaPct);
+    snprintf(sessStartPctBuf, sizeof(sessStartPctBuf), "%.1f", gSessionStartPct);
+  }
+
+  const char *flowStateStr = countingWater ? flowStateToString(gFlowState) : "stabil";
+  const char *levelState = "tidak-ada-data";
+  if (hasStableDistance && countingWater) {
+    levelState = (levelPct <= 0.5f)    ? "kosong"
+                 : (levelPct < 15.0f)  ? "kritis"
                  : (levelPct < 30.0f)  ? "rendah"
                  : (levelPct < 85.0f)  ? "normal"
                  : (levelPct < 95.0f)  ? "hampir-penuh"
@@ -1621,30 +2157,34 @@ static void publishLevel() {
   }
   if (!countingWater) levelState = sensorView;
   const char *sensorHealth =
-      (!m.valid && consecutiveInvalidBursts >= 3) ? "no-echo"
+      (strcmp(sensorView, "kabel-error") == 0)     ? "sensor-fault"
+      : (!m.valid && consecutiveInvalidBursts >= 3) ? "no-echo"
       : stale                                      ? "stale"
       : m.stepRejected                             ? "jump-unconfirmed"
                                                    : m.quality;
   time_t nowEpoch = time(nullptr);
   unsigned long epochSec =
       (ntpSynced && nowEpoch > 1700000000) ? (unsigned long)nowEpoch : 0UL;
-  if (m.valid) {
-    snprintf(spreadBuf, sizeof(spreadBuf), "%.2f", m.spreadCm);
-  }
-  if (!isnan(probeCm)) snprintf(probeBuf, sizeof(probeBuf), "%.1f", probeCm);
 
-  // Payload ramping (hemat bandwidth/biaya broker): counter diagnostik lengkap
-  // tetap tersedia lewat /api/status dan log serial, tidak di setiap publish.
-  char payload[768];
+  char payload[1408];
   snprintf(payload, sizeof(payload),
            "{\"device\":\"%s\",\"firmwareVersion\":\"%s\",\"env\":\"%s\","
            "\"valid\":%s,\"stale\":%s,\"quality\":\"%s\",\"qualityScore\":%d,"
-           "\"levelPercent\":%s,\"levelState\":\"%s\",\"sensorHealth\":\"%s\",\"sensorView\":\"%s\",\"probeCm\":%s,"
-           "\"distanceCm\":%s,"
-           "\"waterHeightCm\":%s,\"spreadCm\":%s,\"volumeLiter\":%s,\"tankCapacityLiters\":%.3f,"
+           "\"levelPercent\":%s,\"remainingPercent\":%s,\"levelState\":\"%s\","
+           "\"sensorHealth\":\"%s\",\"sensorView\":\"%s\",\"probeCm\":%s,"
+           "\"distanceCm\":%s,\"measuredCm\":%s,"
+           "\"waterHeightCm\":%s,\"remainingCm\":%s,\"spreadCm\":%s,"
+           "\"volumeLiter\":%s,\"remainingLiter\":%s,"
+           "\"effectiveCapacityLiters\":%.3f,\"capacitySource\":\"%s\",\"tankCapacityLiters\":%.3f,"
+           "\"lastWaterPercent\":%s,\"lastWaterLiter\":%s,"
+           "\"flowState\":\"%s\",\"flowRateCmMin\":%.2f,\"flowRateLMin\":%.2f,"
+           "\"sessionType\":\"%s\",\"sessionActive\":%s,"
+           "\"sessionDeltaCm\":%s,\"sessionDeltaLiter\":%s,\"sessionDeltaPct\":%s,"
+           "\"sessionStartPct\":%s,\"sessionDurationSec\":%lu,\"etaSec\":%s,"
+           "\"autoCal\":%s,"
            "\"validSamples\":%d,\"totalSamples\":%d,"
            "\"tempC\":%.1f,"
-           "\"sensorEmptyCm\":%.0f,\"sensorFullCm\":%.0f,"
+           "\"sensorEmptyCm\":%.1f,\"sensorFullCm\":%.1f,"
            "\"vinMv\":%s,\"vbatMv\":%s,\"chipTempC\":%.1f,"
            "\"epochSec\":%lu,\"ntpSynced\":%s,"
            "\"bootCount\":%lu,\"resetReason\":\"%s\",\"brownoutCount\":%lu,\"wdtCount\":%lu,\"panicCount\":%lu,"
@@ -1652,13 +2192,22 @@ static void publishLevel() {
            DEVICE_ID, FIRMWARE_VERSION, APP_ENV,
            currentValid ? "true" : "false", stale ? "true" : "false",
            m.quality, m.qualityScore,
-           levelBuf, levelState, sensorHealth, sensorView, probeBuf,
-           distBuf, heightBuf, spreadBuf, volBuf,
-           (double)cfg.tankCapacityLiters,
+           levelBuf, remPctBuf, levelState,
+           sensorHealth, sensorView, probeBuf,
+           distBuf, measuredBuf,
+           heightBuf, remCmBuf, spreadBuf,
+           volBuf, remVolBuf,
+           (double)effCapLiters, capSource, (double)cfg.tankCapacityLiters,
+           lastPctBuf, lastVolBuf,
+           flowStateStr, (double)(countingWater ? gFlowRateCmMin : 0.0f),
+           (double)(countingWater ? gFlowRateLMin : 0.0f),
+           gSessionType, (gFlowState != FlowState::STABLE && countingWater) ? "true" : "false",
+           sessDeltaCmBuf, sessDeltaLBuf, sessDeltaPctBuf,
+           sessStartPctBuf, (unsigned long)gSessionDurationSec, etaBuf,
+           cfg.autoCal ? "true" : "false",
            m.validSamples, m.totalSamples,
            (double)AIR_TEMP_CELSIUS,
-           (double)calPoints[0].distanceCm,
-           (double)calPoints[calPointCount - 1].distanceCm,
+           (double)emptyCm, (double)fullCm,
            vinBuf, vbatBuf, (double)temperatureRead(),
            epochSec, ntpSynced ? "true" : "false",
            (unsigned long)diagBootCount, resetReasonToString(gResetReason),
@@ -1680,12 +2229,15 @@ static void publishLevel() {
 #ifdef ENV_DEV
   const bool shouldPublish = true;  // dev: tiap burst terlihat untuk debugging
 #else
-  // Prod: publish saat berubah berarti / status berubah / heartbeat 60 dtk — atau selalu bila realtimeMode.
-  const bool levelChanged = hasStableDistance &&
-                            (!hasPublished || fabsf(levelPct - lastPublishedLevelPct) >= 0.5f ||
-                             fabsf(stableDistanceCm - lastPublishedDistanceCm) >= 1.0f);
+  const bool viewChanged = strcmp(sensorView, lastPublishedSensorView) != 0 ||
+                           strcmp(flowStateStr, lastPublishedFlowState) != 0;
+  const bool levelChanged = hasStableDistance && countingWater &&
+                            (!hasPublished || isnan(lastPublishedLevelPct) ||
+                             fabsf(levelPct - lastPublishedLevelPct) >= 0.4f ||
+                             fabsf(stableDistanceCm - lastPublishedDistanceCm) >= 0.8f);
   const bool shouldPublish = !hasPublished || currentValid != lastPublishedValid ||
-                             stale != lastPublishedStale || levelChanged || realtimeMode ||
+                             stale != lastPublishedStale || viewChanged || levelChanged ||
+                             (gFlowState != FlowState::STABLE) || realtimeMode ||
                              (burstEndMs - lastPublishedMs >= 60000UL);
 #endif
   if (!shouldPublish) {
@@ -1697,8 +2249,10 @@ static void publishLevel() {
     hasPublished = true;
     lastPublishedValid = currentValid;
     lastPublishedStale = stale;
-    lastPublishedLevelPct = levelPct;
-    lastPublishedDistanceCm = hasStableDistance ? stableDistanceCm : NAN;
+    lastPublishedLevelPct = countingWater ? levelPct : NAN;
+    lastPublishedDistanceCm = (hasStableDistance && countingWater) ? stableDistanceCm : NAN;
+    lastPublishedSensorView = sensorView;
+    lastPublishedFlowState = flowStateStr;
     lastPublishedMs = millis();
     LOGD("MQTT", "Publish OK (%u byte) -> %s", (unsigned)strlen(payload), cfg.mqttTopic.c_str());
     if (currentValid) {
@@ -1708,7 +2262,8 @@ static void publishLevel() {
     }
   } else {
     diagPublishFailures++;
-    LOGW("MQTT", "Publish GAGAL (state=%d) payload=%s", mqtt.state(), payload);
+    LOGW("MQTT", "Publish GAGAL (state=%d len=%u) payload=%s",
+         mqtt.state(), (unsigned)strlen(payload), payload);
   }
 }
 
@@ -1812,7 +2367,7 @@ static void handleSerialCommand(char *line) {
   LOGI("CMD", "Perintah serial diterima: %s", line);
 
   if (strcmp(line, "help") == 0) {
-    LOGI("CMD", "Perintah: help | status | wifi [scan|status] | mqtt [status] | power/listrik | time | sensor [test] | tank [liter|auto <diameterCm>|reset] | cal [show|empty [cm]|full [cm]|reset] | volcal [start <liter>|add|done [full]|show|reset] | ota | ping [teks] | loglevel ERROR|WARN|INFO|DEBUG | realtime [on|off] | restart");
+    LOGI("CMD", "Perintah: help | status | wifi [scan|status] | mqtt [status] | power/listrik | time | sensor [test] | target lock | session reset | autocal [on|off] | tank [liter|auto <diameterCm>|reset] | cal [show|auto [diameterCm]|preset <emptyCm> <fullCm> <liter>|empty [cm]|full [cm]|reset] | volcal [start <liter>|add|done [full]|show|reset] | ota | ping [teks] | loglevel ERROR|WARN|INFO|DEBUG | realtime [on|off] | restart");
   } else if (strcmp(line, "status") == 0) {
     logPeriodicDiagnostics();
     LOGI("CMD", "WiFi: %s ssid='%s' ip=%s rssi=%d | MQTT: %s %s:%d topik=%s state=%d | "
@@ -1938,49 +2493,137 @@ static void handleSerialCommand(char *line) {
     } else {
       LOGW("VOL", "Format: volcal [start <liter-ember>|add|done|done full|show|reset]");
     }
+  } else if (strcmp(line, "target lock") == 0) {
+    if (hasLastMeasured) {
+      lockTargetAsWater(lastMeasuredCm, true);
+      immediateMeasureRequested = true;
+      LOGI("SENS", "Target pada %.1f cm dikunci manual sebagai permukaan AIR.", lastMeasuredCm);
+    } else {
+      LOGW("SENS", "Belum ada bacaan jarak valid untuk dikunci sebagai air.");
+    }
+  } else if (strcmp(line, "session reset") == 0) {
+    resetFlowTracking(true);
+    immediateMeasureRequested = true;
+    LOGI("FLOW", "Sesi pengisian/pemakaian air di-reset ke 0.");
+  } else if (strcmp(line, "autocal") == 0 || strncmp(line, "autocal ", 8) == 0) {
+    if (strstr(line, " off") != nullptr) cfg.autoCal = false;
+    else if (strstr(line, " on") != nullptr) cfg.autoCal = true;
+    else cfg.autoCal = !cfg.autoCal;
+    saveConfig();
+    immediateMeasureRequested = true;
+    LOGI("CAL", "Auto-kalibrasi adaptif %s.", cfg.autoCal ? "AKTIF" : "MATI");
   } else if (strcmp(line, "tank") == 0 || strncmp(line, "tank ", 5) == 0) {
+    const char *capSrc = "otomatis";
+    float effCap = getEffectiveCapacityLiters(capSrc);
     if (strcmp(line, "tank") == 0) {
-      LOGI("CMD", "Kapasitas toren: %s", cfg.tankCapacityLiters > 0 ? String(cfg.tankCapacityLiters, 0).c_str() : "(belum diatur; ketik: tank <liter>)");
+      LOGI("CMD", "Kapasitas toren: %.1f L (sumber=%s, manual=%.1f L)",
+           effCap, capSrc, cfg.tankCapacityLiters);
     } else if (strcmp(line + 5, "reset") == 0) {
       cfg.tankCapacityLiters = 0.0f;
+      resetFlowTracking(true);
       saveConfig();
-      LOGI("CMD", "Kapasitas toren di-reset (volume tidak diestimasi).");
+      immediateMeasureRequested = true;
+      const char *autoSrc = "otomatis";
+      float autoCap = getEffectiveCapacityLiters(autoSrc);
+      LOGI("CMD", "Kapasitas manual di-reset -> memakai estimasi otomatis %.1f liter.", autoCap);
     } else if (strncmp(line + 5, "auto ", 5) == 0) {
       float diameterCm = 0.0f;
       float usableHeightCm = calPoints[0].distanceCm - calPoints[calPointCount - 1].distanceCm;
-      if (sscanf(line, "tank auto %f", &diameterCm) == 1 && diameterCm >= 30.0f &&
-          diameterCm <= 300.0f && usableHeightCm > 2.0f) {
+      if (sscanf(line, "tank auto %f", &diameterCm) == 1 && diameterCm >= 4.0f &&
+          diameterCm <= 400.0f && usableHeightCm > 1.5f) {
         float radiusCm = diameterCm / 2.0f;
         float liters = 3.14159265f * radiusCm * radiusCm * usableHeightCm / 1000.0f;
         cfg.tankCapacityLiters = liters;
+        resetFlowTracking(true);
         saveConfig();
+        immediateMeasureRequested = true;
         LOGI("CMD",
-             "Kapasitas AUTO dari diameter %.0f cm x rentang kalibrasi %.0f cm = %.0f liter (estimasi silinder; bentuk toren asli agak mengerucut).",
+             "Kapasitas AUTO dari diameter %.1f cm x rentang %.1f cm = %.2f liter.",
              diameterCm, usableHeightCm, liters);
       } else {
-        LOGW("CMD", "Format salah. Contoh: tank auto 90  (diameter toren dalam cm, 30..300)");
+        LOGW("CMD", "Format salah. Contoh: tank auto 90  (diameter wadah/toren dalam cm, 4..400)");
       }
     } else {
       float v = -1.0f;
       if (sscanf(line + 5, "%f", &v) == 1 && v >= 0.0f && v <= 100000.0f) {
         cfg.tankCapacityLiters = v;
+        resetFlowTracking(true);
         saveConfig();
-        LOGI("CMD", "Kapasitas toren disimpan: %.0f liter (volume di payload = level%% x kapasitas).", v);
+        immediateMeasureRequested = true;
+        LOGI("CMD", "Kapasitas toren disimpan: %.2f liter.", v);
       } else {
-        LOGW("CMD", "Format salah. Contoh: tank 1000 | tank reset");
+        LOGW("CMD", "Format salah. Contoh: tank 1000 | tank 0.35 | tank reset");
       }
     }
   } else if (strcmp(line, "cal") == 0 || strncmp(line, "cal ", 4) == 0) {
     if (strcmp(line, "cal") == 0 || strcmp(line, "cal show") == 0) {
+      const char *capSrc = "otomatis";
+      float effCap = getEffectiveCapacityLiters(capSrc);
       for (int i = 0; i < calPointCount; i++) {
         LOGI("CAL", "Titik %d: jarak %.1f cm -> level %.1f%%", i + 1,
              calPoints[i].distanceCm, calPoints[i].levelPercent);
       }
+      LOGI("CAL", "Kapasitas efektif: %.2f L (%s) | autocal=%s",
+           effCap, capSrc, cfg.autoCal ? "on" : "off");
+    } else if (strcmp(line, "cal auto") == 0 || strncmp(line, "cal auto ", 9) == 0) {
+      // Kalibrasi 1-klik dari wadah kosong yang sedang dihadapi sensor (gelas, ember, toren):
+      // empty = jarak terukur sekarang; full = otomatis ~18% empty (min 2.3 cm untuk gelas, maks 25 cm).
+      float diameterArg = 0.0f;
+      bool hasDiameter = (strncmp(line, "cal auto ", 9) == 0 && sscanf(line + 9, "%f", &diameterArg) == 1);
+      float measuredNow = hasLastMeasured ? lastMeasuredCm : (hasStableDistance ? stableDistanceCm : -1.0f);
+      if (measuredNow < 5.0f || measuredNow > 395.0f) {
+        LOGW("CAL", "Arahkan sensor ke dasar wadah/toren kosong (5..395 cm) dulu lalu jalankan 'cal auto'.");
+      } else {
+        float autoFull = roundf(measuredNow * 0.18f * 10.0f) / 10.0f;
+        if (autoFull < 2.3f) autoFull = 2.3f;
+        if (autoFull > 25.0f) autoFull = 25.0f;
+        if (measuredNow <= autoFull + 2.0f) autoFull = fmaxf(2.0f, measuredNow - 3.0f);
+        initCalibrationPoints();
+        calPoints[0].distanceCm = measuredNow;
+        calPoints[calPointCount - 1].distanceCm = autoFull;
+        if (hasDiameter && diameterArg >= 4.0f && diameterArg <= 400.0f) {
+          float r = diameterArg * 0.5f;
+          cfg.tankCapacityLiters = 3.14159265f * r * r * (measuredNow - autoFull) / 1000.0f;
+        } else {
+          cfg.tankCapacityLiters = 0.0f;  // pakai estimasi proporsional otomatis
+        }
+        lockTargetAsWater(measuredNow, true);
+        saveConfig();
+        immediateMeasureRequested = true;
+        const char *src = "otomatis";
+        float effCap = getEffectiveCapacityLiters(src);
+        LOGI("CAL", "Auto-kalibrasi selesai: kosong=%.1f cm, penuh=%.1f cm (tinggi air maks %.1f cm), kapasitas=%.2f L (%s).",
+             measuredNow, autoFull, measuredNow - autoFull, effCap, src);
+      }
+    } else if (strncmp(line, "cal preset ", 11) == 0) {
+      float pEmpty = 0.0f, pFull = 0.0f, pLiters = -1.0f;
+      int parsed = sscanf(line + 11, "%f %f %f", &pEmpty, &pFull, &pLiters);
+      if (parsed >= 2 && pEmpty >= 4.5f && pEmpty <= 400.0f && pFull >= 2.0f &&
+          pFull <= 395.0f && pEmpty > pFull + 2.0f) {
+        initCalibrationPoints();
+        calPoints[0].distanceCm = pEmpty;
+        calPoints[calPointCount - 1].distanceCm = pFull;
+        if (parsed >= 3 && pLiters >= 0.0f && pLiters <= 100000.0f) {
+          cfg.tankCapacityLiters = pLiters;
+        }
+        if (hasLastMeasured && lastMeasuredCm >= pFull - 2.0f && lastMeasuredCm <= pEmpty + 4.0f) {
+          lockTargetAsWater(lastMeasuredCm, true);
+        } else {
+          resetFlowTracking(true);
+        }
+        saveConfig();
+        immediateMeasureRequested = true;
+        const char *src = "otomatis";
+        float effCap = getEffectiveCapacityLiters(src);
+        LOGI("CAL", "Preset diterapkan: kosong=%.1f cm, penuh=%.1f cm, kapasitas=%.2f L (%s).",
+             pEmpty, pFull, effCap, src);
+      } else {
+        LOGW("CAL", "Format: cal preset <emptyCm> <fullCm> [liter] (kosong harus > penuh + 2 cm).");
+      }
     } else if ((strncmp(line, "cal empty", 9) == 0 && (line[9] == '\0' || line[9] == ' ')) ||
                (strncmp(line, "cal full", 8) == 0 && (line[8] == '\0' || line[8] == ' '))) {
-      // Dua bentuk: tanpa angka = tangkap jarak stabil saat ini (toren dikuras/
-      // diisi penuh dulu); dengan angka = jarak hasil meteran langsung, tanpa
-      // perlu menguras/mengisi toren.
+      // Dua bentuk: tanpa angka = tangkap jarak terukur saat ini (menggunakan lastMeasuredCm
+      // agar bisa menangkap dasar toren >120 cm maupun gelas kecil); dengan angka = meteran manual.
       const bool isEmpty = (strncmp(line, "cal empty", 9) == 0);
       const char *suffix = line + (isEmpty ? 9 : 8);
       float numericCm = -1.0f;
@@ -1990,6 +2633,9 @@ static void handleSerialCommand(char *line) {
       if (hasNumeric) {
         targetCm = numericCm;
         source = "input manual";
+      } else if (hasLastMeasured) {
+        targetCm = lastMeasuredCm;
+        source = "pengukuran langsung";
       } else if (hasStableDistance) {
         targetCm = stableDistanceCm;
         source = "pengukuran";
@@ -1998,15 +2644,25 @@ static void handleSerialCommand(char *line) {
         source = "";
       }
       if (targetCm < 0.0f) {
-        LOGW("CAL", "Belum ada pengukuran stabil; jalankan 'sensor' dulu, atau isi angka cm langsung (cal empty <cm>).");
+        LOGW("CAL", "Belum ada pengukuran valid; arahkan sensor ke target atau isi angka cm langsung (cal empty <cm>).");
       } else if (isEmpty) {
-        if (targetCm < 5.0f || targetCm > 400.0f) {
-          LOGW("CAL", "Ditolak: jarak kosong harus 5..400 cm (diberikan %.1f cm).", targetCm);
-        } else if (calPointCount >= 2 && targetCm <= calPoints[1].distanceCm + 2.0f) {
-          LOGW("CAL", "Ditolak: jarak kosong harus > titik penuh + 2 cm.");
+        if (targetCm < 4.5f || targetCm > 400.0f) {
+          LOGW("CAL", "Ditolak: jarak kosong harus 4.5..400 cm (diberikan %.1f cm).", targetCm);
         } else {
+          int last = calPointCount - 1;
+          // Bila jarak kosong baru untuk wadah kecil (mis. gelas 10.8 cm) <= titik penuh lama (20 cm),
+          // sesuaikan titik penuh otomatis supaya user tidak terjebak urutan input!
+          if (calPointCount >= 2 && targetCm <= calPoints[last].distanceCm + 2.0f) {
+            float adjustedFull = fmaxf(2.3f, roundf(targetCm * 0.18f * 10.0f) / 10.0f);
+            if (targetCm <= adjustedFull + 2.0f) adjustedFull = fmaxf(2.0f, targetCm - 2.5f);
+            calPoints[last].distanceCm = adjustedFull;
+            LOGI("CAL", "Titik PENUH disesuaikan otomatis ke %.1f cm mengikuti wadah kecil.", adjustedFull);
+          }
           calPoints[0].distanceCm = targetCm;
+          if (!hasNumeric) lockTargetAsWater(targetCm, true);
+          else resetFlowTracking(true);
           saveConfig();
+          immediateMeasureRequested = true;
           LOGI("CAL", "Titik KOSONG disimpan dari %s: %.1f cm", source, targetCm);
         }
       } else {
@@ -2014,19 +2670,25 @@ static void handleSerialCommand(char *line) {
         if (targetCm < 2.0f || targetCm > 395.0f) {
           LOGW("CAL", "Ditolak: jarak penuh harus 2..395 cm (diberikan %.1f cm).", targetCm);
         } else if (calPointCount >= 2 && calPoints[0].distanceCm <= targetCm + 2.0f) {
-          LOGW("CAL", "Ditolak: jarak penuh harus < titik kosong - 2 cm.");
+          LOGW("CAL", "Ditolak: jarak penuh (%.1f cm) harus < titik kosong (%.1f cm) - 2 cm. Atur titik kosong dulu.",
+               targetCm, calPoints[0].distanceCm);
         } else {
           calPoints[last].distanceCm = targetCm;
+          if (!hasNumeric) lockTargetAsWater(targetCm, true);
+          else resetFlowTracking(true);
           saveConfig();
+          immediateMeasureRequested = true;
           LOGI("CAL", "Titik PENUH disimpan dari %s: %.1f cm", source, targetCm);
         }
       }
     } else if (strcmp(line, "cal reset") == 0) {
       initCalibrationPoints();
+      resetFlowTracking(true);
       saveConfig();
+      immediateMeasureRequested = true;
       LOGI("CAL", "Kalibrasi di-reset ke default compile-time (%d titik).", calPointCount);
     } else {
-      LOGW("CMD", "Format: cal [show|empty [cm]|full [cm]|reset] — tanpa angka menangkap pengukuran saat ini.");
+      LOGW("CMD", "Format: cal [show|auto [diameterCm]|preset <empty> <full> [liter]|empty [cm]|full [cm]|reset]");
     }
   } else if (strcmp(line, "sensor") == 0 || strcmp(line, "sensor test") == 0) {
     if (strcmp(line, "sensor test") == 0) {
@@ -2114,17 +2776,29 @@ static void handleApiStatus() {
   out += ",\"connects\":" + String(diagMqttConnects);
   out += ",\"failures\":" + String(diagMqttFailures);
   out += ",\"publishFailures\":" + String(diagPublishFailures) + "},";
+  const char *apiCapSrc = "otomatis";
+  const float apiEffCap = getEffectiveCapacityLiters(apiCapSrc);
   out += "\"sensor\":{\"hasStable\":" + String(hasStableDistance ? "true" : "false");
+  out += ",\"sensorView\":\"" + jsonEscape(gCurrentSensorView) + "\"";
+  out += ",\"measuredCm\":" + String(hasLastMeasured ? String(lastMeasuredCm, 1) : "null");
   out += ",\"distanceCm\":" + String(hasStableDistance ? String(stableDistanceCm, 1) : "null");
   out += ",\"levelPercent\":" +
          String(hasStableDistance ? String(clampPercent(levelPercentForDistance(stableDistanceCm)), 1) : "null");
+  out += ",\"flowState\":\"" + jsonEscape(flowStateToString(gFlowState)) + "\"";
+  out += ",\"flowRateCmMin\":" + String(gFlowRateCmMin, 2);
+  out += ",\"flowRateLMin\":" + String(gFlowRateLMin, 2);
+  out += ",\"sessionDeltaCm\":" + String(gSessionDeltaCm, 2);
+  out += ",\"sessionDeltaLiter\":" + String(gSessionDeltaLiter, 3);
   out += ",\"consecutiveInvalid\":" + String(consecutiveInvalidBursts);
   out += ",\"invalidBursts\":" + String(diagInvalidBursts);
   out += ",\"suspectedShifts\":" + String(diagSuspectedShifts) + "},";
   out += "\"power\":{\"vinMv\":" + String(vinMv > 0 ? String(vinMv) : "null");
   out += ",\"vbatMv\":" + String(vbatMv > 0 ? String(vbatMv) : "null");
   out += ",\"chipTempC\":" + String(temperatureRead(), 1) + "},";
-  out += "\"tankCapacityLiters\":" + String(cfg.tankCapacityLiters, 0) + ",";
+  out += "\"tankCapacityLiters\":" + String(cfg.tankCapacityLiters, 2) + ",";
+  out += "\"effectiveCapacityLiters\":" + String(apiEffCap, 2) + ",";
+  out += "\"capacitySource\":\"" + jsonEscape(apiCapSrc) + "\",";
+  out += "\"autoCal\":" + String(cfg.autoCal ? "true" : "false") + ",";
   out += "\"calibration\":{\"points\":" + String(calPointCount);
   out += ",\"emptyCm\":" + String(calPoints[0].distanceCm, 1);
   out += ",\"fullCm\":" + String(calPoints[calPointCount - 1].distanceCm, 1) + "},";
@@ -2253,7 +2927,7 @@ void setup() {
     mqtt.setClient(plainClient);
   }
   mqtt.setServer(cfg.mqttHost.c_str(), cfg.mqttPort);
-  mqtt.setBufferSize(1024);
+  mqtt.setBufferSize(1536);
   mqtt.setKeepAlive(120);
   mqtt.setSocketTimeout(10);
   mqtt.setCallback(onMqttCommand);
@@ -2310,12 +2984,14 @@ void loop() {
 #endif
 
 #ifdef ENV_DEV
-  if (realtimeMode || now - lastPublishMs >= publishIntervalMs) {
+  if (immediateMeasureRequested || realtimeMode || now - lastPublishMs >= publishIntervalMs) {
+    immediateMeasureRequested = false;
     lastPublishMs = now;
     publishLevel();  // dev: ukur + log lokal saja, payload tidak dikirim ke broker
   }
 #else
-  if (mqtt.connected() && (realtimeMode || now - lastPublishMs >= publishIntervalMs)) {
+  if (mqtt.connected() && (immediateMeasureRequested || realtimeMode || now - lastPublishMs >= publishIntervalMs)) {
+    immediateMeasureRequested = false;
     lastPublishMs = now;
     publishLevel();
   }

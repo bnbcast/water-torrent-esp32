@@ -3,6 +3,11 @@ import mqtt from 'mqtt';
 import { useHashView } from './hooks/useHashView.js';
 import { VIEW_DASHBOARD, VIEW_LOG, VIEW_TANK3D, VIEW_ULTRASONIC, isPageView } from './lib/viewRouter.js';
 import NoWebGLCard from './components/NoWebGLCard.jsx';
+import {
+  CONTAINER_PRESETS,
+  computeWaterBreakdown,
+  formatDurationId,
+} from './lib/waterMath.js';
 // LogPanel kini hanya dipakai halaman khusus #/log.
 
 // Dev (Vite dev server / localhost): data REAL bila VITE_MQTT_WS_URL diisi
@@ -56,13 +61,33 @@ function parsePayload(text) {
     if (!hasLevel && data.valid !== false) return null;
     return {
       levelPercent: hasLevel ? clamp(level, 0, 100) : null,
+      remainingPercent: num(data.remainingPercent),
       distanceCm: num(data.distanceCm),
+      measuredCm: num(data.measuredCm),
       candidateDistanceCm:
         num(data.candidateDistanceCm),
       waterHeightCm:
         num(data.waterHeightCm),
+      remainingCm: num(data.remainingCm),
       volumeLiter:
         num(data.volumeLiter),
+      remainingLiter: num(data.remainingLiter),
+      effectiveCapacityLiters: num(data.effectiveCapacityLiters),
+      capacitySource: typeof data.capacitySource === 'string' ? data.capacitySource : null,
+      lastWaterPercent: num(data.lastWaterPercent),
+      lastWaterLiter: num(data.lastWaterLiter),
+      flowState: typeof data.flowState === 'string' ? data.flowState : null,
+      flowRateCmMin: num(data.flowRateCmMin),
+      flowRateLMin: num(data.flowRateLMin),
+      sessionType: typeof data.sessionType === 'string' ? data.sessionType : null,
+      sessionActive: data.sessionActive === true,
+      sessionDeltaCm: num(data.sessionDeltaCm),
+      sessionDeltaLiter: num(data.sessionDeltaLiter),
+      sessionDeltaPct: num(data.sessionDeltaPct),
+      sessionStartPct: num(data.sessionStartPct),
+      sessionDurationSec: num(data.sessionDurationSec),
+      etaSec: num(data.etaSec),
+      autoCal: data.autoCal === true,
       sensorEmptyCm:
         num(data.sensorEmptyCm),
       sensorFullCm:
@@ -497,6 +522,7 @@ export default function App() {
   const [capDraft, setCapDraft] = useState('');
   const [emptyCmDraft, setEmptyCmDraft] = useState('');
   const [fullCmDraft, setFullCmDraft] = useState('');
+  const [calTab, setCalTab] = useState('quick');
   const [otaProgressOpen, setOtaProgressOpen] = useState(false);
   const [otaStartedAt, setOtaStartedAt] = useState(0);
   const mqttClientRef = useRef(null);
@@ -538,9 +564,70 @@ export default function App() {
   }, []);
 
   const bridgeManualCloseRef = useRef(false);
+  const clientFlowRef = useRef({ samples: [], state: 'stabil', startH: 0, startPct: 0, extremeH: 0, lastMoveMs: 0, deltaCm: 0, deltaPct: 0, sessionType: 'stabil' });
 
-  const pushReading = (r) => {
+  const pushReading = (rawReading) => {
     const now = new Date();
+    const nowMs = now.getTime();
+    let r = rawReading;
+
+    // Fallback deteksi aliran di browser bila firmware lama belum mengirim flowState.
+    if (r.flowState == null && r.valid !== false && !r.stale && r.waterHeightCm != null && r.levelPercent != null) {
+      const cf = clientFlowRef.current;
+      const prevSample = cf.samples[cf.samples.length - 1];
+      if (!prevSample || nowMs - prevSample.t >= 1000) {
+        cf.samples = [...cf.samples.filter((s) => nowMs - s.t <= 45000), { t: nowMs, h: r.waterHeightCm, pct: r.levelPercent }];
+      }
+      let rateCmMin = 0;
+      let netDh = 0;
+      if (cf.samples.length >= 4) {
+        const base = cf.samples[0];
+        const last = cf.samples[cf.samples.length - 1];
+        netDh = last.h - base.h;
+        const spanSec = (last.t - base.t) / 1000;
+        if (spanSec >= 5) {
+          const n = cf.samples.length;
+          let sumT = 0, sumH = 0;
+          for (const s of cf.samples) { sumT += (s.t - base.t) / 1000; sumH += s.h - base.h; }
+          const meanT = sumT / n, meanH = sumH / n;
+          let num = 0, den = 0;
+          for (const s of cf.samples) {
+            const dt = (s.t - base.t) / 1000 - meanT;
+            num += dt * (s.h - base.h - meanH);
+            den += dt * dt;
+          }
+          if (den > 0.01) rateCmMin = (num / den) * 60;
+        }
+      }
+      if (cf.state === 'stabil') {
+        if (rateCmMin >= 0.3 && netDh >= 0.55) {
+          cf.state = 'mengisi'; cf.sessionType = 'mengisi'; cf.startH = cf.samples[0].h; cf.startPct = cf.samples[0].pct; cf.extremeH = r.waterHeightCm; cf.lastMoveMs = nowMs;
+        } else if (rateCmMin <= -0.3 && netDh <= -0.55) {
+          cf.state = 'berkurang'; cf.sessionType = 'berkurang'; cf.startH = cf.samples[0].h; cf.startPct = cf.samples[0].pct; cf.extremeH = r.waterHeightCm; cf.lastMoveMs = nowMs;
+        }
+      } else if (cf.state === 'mengisi') {
+        if (r.waterHeightCm > cf.extremeH + 0.15) { cf.extremeH = r.waterHeightCm; cf.lastMoveMs = nowMs; }
+        cf.deltaCm = Math.max(0, r.waterHeightCm - cf.startH);
+        cf.deltaPct = Math.max(0, r.levelPercent - cf.startPct);
+        if (rateCmMin < 0.12 && nowMs - cf.lastMoveMs >= 25000) cf.state = 'stabil';
+      } else if (cf.state === 'berkurang') {
+        if (r.waterHeightCm < cf.extremeH - 0.15) { cf.extremeH = r.waterHeightCm; cf.lastMoveMs = nowMs; }
+        cf.deltaCm = Math.min(0, r.waterHeightCm - cf.startH);
+        cf.deltaPct = Math.min(0, r.levelPercent - cf.startPct);
+        if (rateCmMin > -0.12 && nowMs - cf.lastMoveMs >= 25000) cf.state = 'stabil';
+      }
+      r = {
+        ...r,
+        flowState: cf.state,
+        flowRateCmMin: rateCmMin,
+        sessionActive: cf.state !== 'stabil',
+        sessionType: cf.sessionType,
+        sessionDeltaCm: cf.deltaCm,
+        sessionDeltaPct: cf.deltaPct,
+        sessionStartPct: cf.startPct,
+      };
+    }
+
     setReading(r);
     // Bacaan stale/invalid numerik = nilai terakhir ditahan: jangan segarkan
     // receivedAt dan jangan tambahkan titik historis baru (anti-flatline palsu).
@@ -549,7 +636,7 @@ export default function App() {
       // Bacaan di atas titik penuh (objek asing di depan sensor dsb.) tidak
       // masuk riwayat: persennya ter-clamp 100% dan akan mengotori grafik.
       if (r.levelPercent != null && r.sensorView !== 'di-atas-penuh') {
-        setHistory((prev) => [...prev.slice(-599), { t: now.getTime(), level: r.levelPercent }]);
+        setHistory((prev) => [...prev.slice(-599), { t: nowMs, level: r.levelPercent }]);
       }
     }
   };
@@ -580,8 +667,10 @@ export default function App() {
         (entry.tag === 'MQTT' && pending.cmd.startsWith('mqtt')) ||
         (entry.tag === 'PWR' && pending.cmd === 'power') ||
         (entry.tag === 'VOL' && pending.cmd.startsWith('volcal')) ||
-        (entry.tag === 'CAL' && pending.cmd.startsWith('cal')) ||
-        (entry.tag === 'SENS' && pending.cmd === 'sensor');
+        (entry.tag === 'CAL' && (pending.cmd.startsWith('cal') || pending.cmd.startsWith('autocal'))) ||
+        (entry.tag === 'FLOW' && pending.cmd.startsWith('session')) ||
+        (entry.tag === 'CMD' && pending.cmd.startsWith('tank')) ||
+        (entry.tag === 'SENS' && (pending.cmd === 'sensor' || pending.cmd.startsWith('target')));
       if (acked) {
         clearTimeout(pending.timer);
         pendingCmdRef.current = null;
@@ -1071,39 +1160,43 @@ export default function App() {
   }, [reading]);
 
   const deviceOffline = !usbConnected && (connection !== 'connected' || deviceStatus === 'offline');
-  const status = levelStatus(reading?.levelPercent ?? null);
-  const sensorOutside = reading?.sensorView === 'di-luar';
-  const sensorBlind = reading?.sensorView === 'no-echo';
-  const sensorAboveFull = reading?.sensorView === 'di-atas-penuh';
-  const displayStatus = sensorOutside
-    ? {
-        label: `Sensor di luar toren — target ${reading.probeCm != null ? `${reading.probeCm} cm` : 'melebihi dasar toren'}, level tidak dihitung`,
-        tone: 'red',
-      }
-    : sensorBlind
-      ? { label: 'Sensor tidak menerima echo — level tidak dihitung', tone: 'red' }
-      : sensorAboveFull
-        ? { label: 'Di atas titik penuh — periksa posisi sensor', tone: 'orange' }
-        : reading?.stale
-        ? { label: 'Data basi — sensor bermasalah', tone: 'red' }
-        : reading && reading.valid === false
-          ? { label: 'Sensor belum dapat echo', tone: 'red' }
-          : deviceOffline
-            ? { label: 'Perangkat offline', tone: 'red' }
-            : status;
+  const water = computeWaterBreakdown(reading, localCapacity);
+  const targetInfo = water.target;
+  const status = levelStatus(water.filledPercent);
+  const displayStatus = deviceOffline
+    ? { label: 'Perangkat offline', tone: 'red' }
+    : reading?.stale
+      ? { label: 'Data basi — sensor bermasalah', tone: 'red' }
+      : !targetInfo.countingWater && reading
+        ? { label: targetInfo.badge, tone: targetInfo.tone === 'purple' ? 'orange' : targetInfo.tone }
+        : targetInfo.kind === 'di-atas-penuh'
+          ? { label: 'Air melampaui garis penuh', tone: 'orange' }
+          : targetInfo.kind === 'dasar-toren'
+            ? { label: 'Kosong (dasar wadah)', tone: 'orange' }
+            : water.flow.state === 'mengisi'
+              ? { label: 'Sedang mengisi ↑', tone: 'blue' }
+              : water.flow.state === 'berkurang'
+                ? { label: 'Air dipakai ↓', tone: 'orange' }
+                : status;
+
   const formatVolume = (v) =>
-    v == null ? '— L' : v < 1 ? `${Math.round(v * 1000)} ml` : `${v.toFixed(v < 10 ? 1 : 0)} L`;
-  const effectiveCapacity = localCapacity || reading?.tankCapacityLiters || 0;
-  const effectiveVolume =
-    reading?.volumeLiter ??
-    (effectiveCapacity > 0 && reading?.levelPercent != null
-      ? (reading.levelPercent / 100) * effectiveCapacity
-      : null);
-  // Diameter toren diturunkan dari kapasitas efektif + bentang kalibrasi
-  // (invers rumus silinder di autoFromDiameter); null bila kapasitas belum diatur.
-  const tankSpanCm = (reading?.sensorEmptyCm ?? 120) - (reading?.sensorFullCm ?? 20);
+    v == null
+      ? '— L'
+      : Math.abs(v) < 1
+        ? `${Math.round(v * 1000)} ml`
+        : `${v.toFixed(Math.abs(v) < 10 ? 1 : 0)} L`;
+  const formatSignedVolume = (v) => {
+    if (v == null || !Number.isFinite(v)) return '0 L';
+    const sign = v > 0 ? '+' : v < 0 ? '-' : '';
+    const abs = Math.abs(v);
+    return abs < 1 ? `${sign}${Math.round(abs * 1000)} ml` : `${sign}${abs.toFixed(abs < 10 ? 1 : 0)} L`;
+  };
+  const effectiveCapacity = water.capacityLiters;
+  const effectiveVolume = water.filledLiters;
+  // Diameter toren diturunkan dari kapasitas efektif + bentang kalibrasi.
+  const tankSpanCm = water.spanCm;
   const tankDiameterCm =
-    effectiveCapacity > 0 && tankSpanCm > 2
+    effectiveCapacity > 0 && tankSpanCm > 1.5
       ? 2 * Math.sqrt((effectiveCapacity * 1000) / (Math.PI * tankSpanCm))
       : null;
   const goDashboard = () => {
@@ -1129,15 +1222,15 @@ export default function App() {
   }, []);
   const heroValue =
     heroUnit === 'cm'
-      ? reading?.waterHeightCm != null
-        ? `${reading.waterHeightCm.toFixed(1)} cm`
+      ? water.filledCm != null
+        ? `${water.filledCm.toFixed(1)} cm`
         : '-- cm'
       : heroUnit === 'L'
         ? effectiveVolume != null
           ? formatVolume(effectiveVolume)
           : '-- L'
-        : reading?.levelPercent != null
-          ? `${reading.levelPercent.toFixed(1)}%`
+        : water.filledPercent != null
+          ? `${water.filledPercent.toFixed(1)}%`
           : '--%';
   const chartStats = visibleHistory.length
     ? {
@@ -1166,14 +1259,14 @@ export default function App() {
   const sendCalNumeric = (which) => {
     const raw = which === 'empty' ? emptyCmDraft : fullCmDraft;
     const v = parseFloat(raw);
-    const inRange = which === 'empty' ? v >= 5 && v <= 400 : v >= 2 && v <= 395;
+    const inRange = which === 'empty' ? v >= 4.5 && v <= 400 : v >= 2 && v <= 395;
     if (!Number.isFinite(v) || !inRange) {
       setPopup({
         tone: 'warn',
         title: 'Jarak tidak valid',
         message:
           which === 'empty'
-            ? 'Isi jarak kosong (sensor ke dasar toren) 5–400 cm sesuai meteran.'
+            ? 'Isi jarak kosong (sensor ke dasar wadah/toren) 4,5–400 cm sesuai meteran.'
             : 'Isi jarak penuh (sensor ke garis air penuh) 2–395 cm sesuai meteran.',
       });
       return;
@@ -1184,17 +1277,25 @@ export default function App() {
     );
   };
 
+  const applyPreset = (preset) => {
+    setLocalCapacity(0);
+    lsSet('toren-capacity', '0');
+    setCapDraft(String(preset.liters));
+    setEmptyCmDraft(String(preset.emptyCm));
+    setFullCmDraft(String(preset.fullCm));
+    deviceCommand(
+      `Preset ${preset.label}`,
+      `cal preset ${preset.emptyCm} ${preset.fullCm} ${preset.liters}`,
+    );
+  };
+
   const commitCapacity = (raw) => {
     const text = String(raw).trim();
     if (text === '') {
-      if (localCapacity) {
-        setLocalCapacity(0);
-        lsSet('toren-capacity', '0');
-        setPopup({
-          tone: 'info',
-          title: 'Kapasitas direset',
-          message: 'Estimasi volume lokal dimatikan. Nilai dari perangkat (bila ada) akan dipakai lagi.',
-        });
+      setLocalCapacity(0);
+      lsSet('toren-capacity', '0');
+      if (usbConnected || connection === 'connected') {
+        deviceCommand('Reset kapasitas ke otomatis', 'tank reset');
       }
       return;
     }
@@ -1203,19 +1304,22 @@ export default function App() {
       setPopup({
         tone: 'warn',
         title: 'Kapasitas tidak valid',
-        message: 'Isi kapasitas toren antara 1 sampai 100.000 liter, atau kosongkan untuk mereset.',
+        message: 'Isi kapasitas antara 0,1 sampai 100.000 liter, atau kosongkan untuk estimasi otomatis.',
       });
       return;
     }
     const rounded = Math.round(v * 100) / 100;
-    const changed = rounded !== Math.round((localCapacity || 0) * 100) / 100;
-    setLocalCapacity(rounded);
-    lsSet('toren-capacity', String(rounded));
-    if (changed) {
+    if (usbConnected || connection === 'connected') {
+      setLocalCapacity(0);
+      lsSet('toren-capacity', '0');
+      deviceCommand('Simpan kapasitas ke ESP32', `tank ${rounded}`);
+    } else {
+      setLocalCapacity(rounded);
+      lsSet('toren-capacity', String(rounded));
       setPopup({
         tone: 'info',
-        title: 'Kapasitas diperbarui',
-        message: `Kapasitas toren lokal sekarang ${formatVolume(rounded)}. Estimasi volume dihitung ulang dari persen level.`,
+        title: 'Kapasitas lokal disimpan',
+        message: `Kapasitas diset ${formatVolume(rounded)} di browser ini (hubungkan ESP32 untuk menyimpan permanen ke alat).`,
       });
     }
   };
@@ -1456,14 +1560,17 @@ export default function App() {
               >
                 <Suspense fallback={<div className="secondary-text">Memuat visualisasi 3D…</div>}>
                   <Tank3DPage
-                    levelPercent={reading?.levelPercent ?? null}
+                    levelPercent={water.filledPercent}
                     distanceCm={reading?.distanceCm ?? null}
-                    sensorEmptyCm={reading?.sensorEmptyCm ?? 120}
-                    sensorFullCm={reading?.sensorFullCm ?? 20}
+                    measuredCm={targetInfo.measuredCm}
+                    sensorView={reading?.sensorView ?? null}
+                    sensorEmptyCm={water.emptyCm}
+                    sensorFullCm={water.fullCm}
                     valid={reading ? reading.valid : undefined}
                     stale={reading?.stale ?? false}
                     quality={reading?.quality ?? null}
-                    volumeLiter={effectiveVolume ?? null}
+                    volumeLiter={water.filledLiters}
+                    remainingLiter={water.unfilledLiters}
                     tankCapacityLiters={effectiveCapacity || null}
                     diameterCm={tankDiameterCm}
                     autoRotate={true}
@@ -1493,17 +1600,20 @@ export default function App() {
               <Suspense fallback={<div className="secondary-text">Memuat bench ultrasonik…</div>}>
                 <UltrasonicTestPage
                   distanceCm={reading?.distanceCm ?? null}
-                  levelPercent={reading?.levelPercent ?? null}
-                  sensorEmptyCm={reading?.sensorEmptyCm ?? 120}
-                  sensorFullCm={reading?.sensorFullCm ?? 20}
+                  measuredCm={targetInfo.measuredCm}
+                  sensorView={reading?.sensorView ?? null}
+                  levelPercent={water.filledPercent}
+                  sensorEmptyCm={water.emptyCm}
+                  sensorFullCm={water.fullCm}
                   valid={reading ? reading.valid : undefined}
                   stale={reading?.stale ?? false}
                   quality={reading?.quality ?? null}
-                  volumeLiter={effectiveVolume ?? null}
+                  volumeLiter={water.filledLiters}
+                  remainingLiter={water.unfilledLiters}
                   tankCapacityLiters={effectiveCapacity || null}
                   diameterCm={tankDiameterCm}
                   tempC={reading?.tempC ?? null}
-                    envOffline={deviceOffline}
+                  envOffline={deviceOffline}
                   onBack={goDashboard}
                   envLabel={APP_ENV_LABEL}
                 />
@@ -1555,16 +1665,101 @@ export default function App() {
             <div className="level-fill" aria-hidden="true">
               <div
                 className={`level-fill-bar tone-${displayStatus.tone}${reading?.stale ? ' is-stale' : ''}`}
-                style={{ width: `${reading?.levelPercent ?? 0}%` }}
+                style={{ width: `${water.filledPercent ?? 0}%` }}
               />
             </div>
             <div className="level-ticks" aria-hidden="true">
               <span>0</span><span>25</span><span>50</span><span>75</span><span>100</span>
             </div>
 
+            <div className={`target-banner tone-${targetInfo.tone}`} role="status">
+              <div className="target-banner-main">
+                <span className="target-banner-badge">{targetInfo.badge}</span>
+                <span className="target-banner-desc">{targetInfo.description}</span>
+              </div>
+              {targetInfo.canForceWaterLock && (
+                <button
+                  type="button"
+                  className="pill-btn small"
+                  onClick={() => deviceCommand('Kunci target sebagai air', 'target lock')}
+                  title="Klik bila sensor sebenarnya sudah dipasang menghadap permukaan air tenang"
+                >
+                  Ini permukaan air
+                </button>
+              )}
+            </div>
+
+            <div className="water-auto-grid" aria-label="Perhitungan air otomatis">
+              <div className="water-tile">
+                <span className="water-tile-label">Air Terisi</span>
+                <span className="water-tile-value">
+                  {water.filledLiters != null ? formatVolume(water.filledLiters) : '—'}
+                </span>
+                <span className="water-tile-note">
+                  {water.filledPercent != null
+                    ? `${water.filledPercent.toFixed(1)}% · tinggi ${water.filledCm?.toFixed(1) ?? '0.0'} cm`
+                    : water.lastWaterPercent != null
+                      ? `Terakhir terkunci ${water.lastWaterPercent.toFixed(1)}% (${formatVolume(water.lastWaterLiters)})`
+                      : 'Menunggu target air'}
+                </span>
+              </div>
+
+              <div className="water-tile">
+                <span className="water-tile-label">Belum Terisi</span>
+                <span className="water-tile-value">
+                  {water.unfilledLiters != null ? formatVolume(water.unfilledLiters) : '—'}
+                </span>
+                <span className="water-tile-note">
+                  {water.unfilledPercent != null
+                    ? `${water.unfilledPercent.toFixed(1)}% kosong · kurang ${water.unfilledCm?.toFixed(1) ?? '0.0'} cm`
+                    : `Kapasitas ${formatVolume(effectiveCapacity)} (${water.capacitySource})`}
+                </span>
+              </div>
+
+              <div className={`water-tile flow-${water.flow.state}`}>
+                <span className="water-tile-label">
+                  {water.flow.state === 'mengisi'
+                    ? 'Sedang Mengisi ↑'
+                    : water.flow.state === 'berkurang'
+                      ? 'Sedang Berkurang ↓'
+                      : 'Perubahan / Pengisian'}
+                </span>
+                <span className="water-tile-value">
+                  {water.flow.state === 'mengisi'
+                    ? `Naik +${Math.abs(water.flow.deltaCm).toFixed(1)} cm`
+                    : water.flow.state === 'berkurang'
+                      ? `Turun -${Math.abs(water.flow.deltaCm).toFixed(1)} cm`
+                      : Math.abs(water.flow.deltaCm) >= 0.3
+                        ? `${water.flow.deltaCm >= 0 ? 'Naik +' : 'Turun -'}${Math.abs(water.flow.deltaCm).toFixed(1)} cm`
+                        : 'Stabil (0 cm)'}
+                </span>
+                <span className="water-tile-note">
+                  {water.flow.state === 'mengisi' ? (
+                    <>
+                      <b>{formatSignedVolume(Math.abs(water.flow.deltaLiters))}</b> (+{Math.abs(water.flow.deltaPct).toFixed(1)}%) ·{' '}
+                      +{water.flow.rateCmMin.toFixed(1)} cm/mnt ({formatSignedVolume(water.flow.rateLMin)}/mnt)
+                      {water.flow.etaSec != null ? ` · penuh ~${formatDurationId(water.flow.etaSec)}` : ''}
+                    </>
+                  ) : water.flow.state === 'berkurang' ? (
+                    <>
+                      <b>{formatSignedVolume(-Math.abs(water.flow.deltaLiters))}</b> (-{Math.abs(water.flow.deltaPct).toFixed(1)}%) ·{' '}
+                      {water.flow.rateCmMin.toFixed(1)} cm/mnt ({formatSignedVolume(water.flow.rateLMin)}/mnt)
+                    </>
+                  ) : Math.abs(water.flow.deltaCm) >= 0.3 ? (
+                    <>
+                      Sesi terakhir {formatSignedVolume(water.flow.deltaLiters)} ({water.flow.deltaPct >= 0 ? '+' : ''}
+                      {water.flow.deltaPct.toFixed(1)}%)
+                    </>
+                  ) : (
+                    'Otomatis menghitung kenaikan saat air diisi'
+                  )}
+                </span>
+              </div>
+            </div>
+
             {reading?.qualityScore != null && (
               <div className="quality-row">
-                <span>Kualitas sensor</span>
+                <span>Kualitas pantulan</span>
                 <div className="quality-meter" aria-hidden="true">
                   <div style={{ width: `${reading.qualityScore}%` }} />
                 </div>
@@ -1577,7 +1772,7 @@ export default function App() {
           </div>
 
           <div className="card tank-card">
-            <TankGauge levelPercent={reading?.levelPercent ?? null} />
+            <TankGauge levelPercent={water.filledPercent ?? water.lastWaterPercent ?? null} />
           </div>
         </section>
 
@@ -1586,25 +1781,35 @@ export default function App() {
         <section className="card grouped stats-section" aria-label="Detail pengukuran">
           <div className="group-row">
             <span className="row-icon blue">{Icons.ruler}</span>
-            <span className="row-label">Jarak sensor</span>
-            <span className="row-value">{fmt(reading?.distanceCm, 'cm')}</span>
+            <span className="row-label">Jarak ultrasonik (nyata)</span>
+            <span className="row-value">
+              {targetInfo.measuredCm != null
+                ? `${targetInfo.measuredCm.toFixed(1)} cm · ${targetInfo.title}`
+                : targetInfo.kind === 'langit'
+                  ? '> 400 cm · Langit / terbuka'
+                  : '—'}
+            </span>
           </div>
           <div className="group-row">
             <span className="row-icon teal">{Icons.waves}</span>
-            <span className="row-label">Tinggi air</span>
-            <span className="row-value">{fmt(reading?.waterHeightCm, 'cm')}</span>
+            <span className="row-label">Tinggi air / Sisa ruang</span>
+            <span className="row-value">
+              {water.filledCm != null && water.unfilledCm != null
+                ? `${water.filledCm.toFixed(1)} cm isi · ${water.unfilledCm.toFixed(1)} cm kosong`
+                : '—'}
+            </span>
           </div>
           <div className="group-row">
             <span className="row-icon purple">{Icons.droplet}</span>
-            <span className="row-label">Volume</span>
+            <span className="row-label">Kapasitas total ({water.capacitySource})</span>
             <button
               type="button"
               className="row-value cap-edit-btn"
-              title="Klik untuk mengubah kapasitas toren (bisa dikoreksi kapan saja)"
+              title="Klik untuk memilih ukuran wadah/toren atau mengubah kapasitas"
               aria-label="Ubah kapasitas toren"
               onClick={openCapacityEditor}
             >
-              {effectiveVolume != null ? formatVolume(effectiveVolume) : '— L'}
+              {effectiveCapacity > 0 ? formatVolume(effectiveCapacity) : '— L'}
               <span className="cap-edit-icon" aria-hidden="true">{Icons.edit}</span>
             </button>
           </div>
@@ -1723,115 +1928,210 @@ export default function App() {
           </div>
         </section>
 
-        <section id="kalibrasi" className="card grouped cal-card" aria-label="Kalibrasi toren">
+        <section id="kalibrasi" className="card grouped cal-card" aria-label="Pengaturan ukuran wadah">
           <div className="events-head">
-            <h2>Kalibrasi</h2>
+            <h2>Pengaturan Wadah / Toren</h2>
+            <div className="segmented" role="tablist" aria-label="Mode pengaturan wadah">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={calTab === 'quick'}
+                className={calTab === 'quick' ? 'selected' : ''}
+                onClick={() => setCalTab('quick')}
+              >
+                Cepat
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={calTab === 'manual'}
+                className={calTab === 'manual' ? 'selected' : ''}
+                onClick={() => setCalTab('manual')}
+              >
+                Manual
+              </button>
+            </div>
           </div>
-          <p className="cap-note">
-            Jarak diukur dari muka sensor ke permukaan air. Tangkap <b>kosong</b> saat toren
-            benar-benar kosong, <b>penuh</b> saat air mencapai garis penuh. Tinggi air = jarak
-            kosong − jarak sekarang; persen dan volume mengikuti kedua titik ini.
-          </p>
 
-          <div className="cal-row">
-            <span className="row-label">Kosong</span>
-            <span className="row-value">{reading?.sensorEmptyCm ?? 120} cm</span>
-            <button
-              type="button"
-              className="pill-btn"
-              disabled={reading?.distanceCm == null || !reading?.valid}
-              onClick={() => deviceCommand('Tangkap titik kosong', 'cal empty')}
+          <div className="cal-diagram-wrap">
+            <svg
+              className="cal-diagram"
+              viewBox="0 0 360 124"
+              role="img"
+              aria-label={`Diagram sensor di tutup atas: celah aman penuh ${water.fullCm} cm, tinggi air maks ${water.spanCm.toFixed(1)} cm, dasar kosong ${water.emptyCm} cm`}
             >
-              Tangkap
-            </button>
-            <input
-              type="number"
-              min="5"
-              max="400"
-              value={emptyCmDraft}
-              onChange={(e) => setEmptyCmDraft(e.target.value)}
-              placeholder="cm"
-              aria-label="Jarak kosong manual dalam sentimeter"
-            />
-            <button type="button" className="pill-btn" onClick={() => sendCalNumeric('empty')}>
-              Set
-            </button>
+              {/* Wadah / toren */}
+              <rect x="24" y="24" width="106" height="86" rx="10" className="cd-tank" />
+              <rect x="57" y="14" width="40" height="12" rx="4" className="cd-sensor" />
+              <text x="77" y="10" textAnchor="middle" className="cd-sensor-lbl">SENSOR (atas)</text>
+              {/* Garis penuh & air */}
+              <rect x="28" y="48" width="98" height="58" rx="6" className="cd-water" />
+              <line x1="24" y1="48" x2="130" y2="48" className="cd-full-line" />
+              {/* Panah celah aman (Full) */}
+              <line x1="142" y1="26" x2="142" y2="48" className="cd-dim-full" />
+              <text x="150" y="39" className="cd-label-strong">
+                Celah aman penuh: {water.fullCm} cm
+              </text>
+              <text x="150" y="51" className="cd-label-sub">
+                (jarak udara agar sensor tetap kering = 100%)
+              </text>
+              {/* Panah tinggi air maks */}
+              <line x1="142" y1="50" x2="142" y2="108" className="cd-dim-water" />
+              <text x="150" y="77" className="cd-label-strong">
+                Tinggi air maks: {water.spanCm.toFixed(1)} cm
+              </text>
+              <text x="150" y="90" className="cd-label-sub">
+                Dasar wadah (0% kosong): {water.emptyCm} cm dari sensor
+              </text>
+              <text x="150" y="106" className="cd-label-live">
+                Terbaca sekarang: {targetInfo.measuredCm != null ? `${targetInfo.measuredCm.toFixed(1)} cm` : '—'} ({targetInfo.title})
+              </text>
+            </svg>
           </div>
 
-          <div className="cal-row">
-            <span className="row-label">Penuh</span>
-            <span className="row-value">{reading?.sensorFullCm ?? 20} cm</span>
-            <button
-              type="button"
-              className="pill-btn"
-              disabled={reading?.distanceCm == null || !reading?.valid}
-              onClick={() => deviceCommand('Tangkap titik penuh', 'cal full')}
-            >
-              Tangkap
-            </button>
-            <input
-              type="number"
-              min="2"
-              max="395"
-              value={fullCmDraft}
-              onChange={(e) => setFullCmDraft(e.target.value)}
-              placeholder="cm"
-              aria-label="Jarak penuh manual dalam sentimeter"
-            />
-            <button type="button" className="pill-btn" onClick={() => sendCalNumeric('full')}>
-              Set
-            </button>
-          </div>
+          {calTab === 'quick' ? (
+            <div className="cal-quick-body">
+              <div className="cal-quick-hero">
+                <div className="cal-quick-copy">
+                  <b>Cara paling gampang (untuk gelas, ember, atau toren apa pun):</b>
+                  <span>
+                    Kosongkan wadah, taruh sensor menghadap lurus ke dasar wadah, lalu klik tombol di samping.
+                    Batas kosong, celah aman, dan estimasi liter langsung diatur otomatis.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="pill-btn ota-btn"
+                  disabled={targetInfo.measuredCm == null}
+                  onClick={() => deviceCommand('Auto-kalibrasi wadah kosong', 'cal auto')}
+                >
+                  Wadah Kosong → Atur Otomatis
+                </button>
+              </div>
 
-          <div className="cal-row">
-            <span className="row-label">Kapasitas</span>
-            <input
-              id="cap-input"
-              type="number"
-              min="0.25"
-              step="0.25"
-              value={capDraft}
-              onChange={(e) => setCapDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') commitCapacity(capDraft);
-              }}
-              placeholder="liter"
-              aria-label="Kapasitas toren (liter)"
-            />
-            <button type="button" className="pill-btn" onClick={() => commitCapacity(capDraft)}>
-              Simpan
-            </button>
-          </div>
+              <div className="cal-preset-label">Atau pilih ukuran jadi (1 klik):</div>
+              <div className="preset-row" role="group" aria-label="Preset ukuran wadah dan toren">
+                {CONTAINER_PRESETS.map((preset) => {
+                  const isSelected =
+                    Math.abs(water.emptyCm - preset.emptyCm) < 0.6 &&
+                    Math.abs(water.fullCm - preset.fullCm) < 0.6;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`pill-btn small preset-btn${isSelected ? ' copied' : ''}`}
+                      title={preset.note}
+                      onClick={() => applyPreset(preset)}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="cal-row">
+                <span className="row-label">Jarak sensor ke dasar (0% kosong)</span>
+                <span className="row-value">{water.emptyCm} cm</span>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  disabled={targetInfo.measuredCm == null}
+                  onClick={() => deviceCommand('Tangkap jarak dasar kosong', 'cal empty')}
+                >
+                  Ukur
+                </button>
+                <input
+                  type="number"
+                  min="4.5"
+                  max="400"
+                  step="0.1"
+                  value={emptyCmDraft}
+                  onChange={(e) => setEmptyCmDraft(e.target.value)}
+                  placeholder="cm"
+                  aria-label="Jarak sensor ke dasar dalam sentimeter"
+                />
+                <button type="button" className="pill-btn" onClick={() => sendCalNumeric('empty')}>
+                  Set
+                </button>
+              </div>
+
+              <div className="cal-row">
+                <span className="row-label">Celah aman saat penuh (100% dari sensor)</span>
+                <span className="row-value">{water.fullCm} cm</span>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  disabled={targetInfo.measuredCm == null}
+                  onClick={() => deviceCommand('Tangkap celah aman penuh', 'cal full')}
+                >
+                  Ukur
+                </button>
+                <input
+                  type="number"
+                  min="2"
+                  max="395"
+                  step="0.1"
+                  value={fullCmDraft}
+                  onChange={(e) => setFullCmDraft(e.target.value)}
+                  placeholder="cm"
+                  aria-label="Celah aman saat penuh dalam sentimeter"
+                />
+                <button type="button" className="pill-btn" onClick={() => sendCalNumeric('full')}>
+                  Set
+                </button>
+              </div>
+
+              <div className="cal-row">
+                <span className="row-label">Kapasitas wadah (opsional)</span>
+                <span className="row-value">
+                  {formatVolume(effectiveCapacity)} ({water.capacitySource})
+                </span>
+                <input
+                  id="cap-input"
+                  type="number"
+                  min="0.1"
+                  step="0.05"
+                  value={capDraft}
+                  onChange={(e) => setCapDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitCapacity(capDraft);
+                  }}
+                  placeholder="liter (kosong=auto)"
+                  aria-label="Kapasitas wadah dalam liter"
+                />
+                <button type="button" className="pill-btn" onClick={() => commitCapacity(capDraft)}>
+                  Simpan
+                </button>
+              </div>
+            </>
+          )}
 
           <div className="cal-row cal-row-foot">
             <span className="cap-note">
-              Jarak sekarang: <b>{reading?.distanceCm != null ? `${reading.distanceCm} cm` : '—'}</b> ·
-              volume sekarang{' '}
-              <b>{effectiveVolume != null ? formatVolume(effectiveVolume) : 'belum diketahui'}</b>
-              {effectiveCapacity > 0 ? ` (kapasitas ${formatVolume(effectiveCapacity)})` : ''}
+              Terisi <b>{water.filledLiters != null ? formatVolume(water.filledLiters) : '—'}</b> ·
+              Belum terisi <b>{water.unfilledLiters != null ? formatVolume(water.unfilledLiters) : '—'}</b> ·
+              Kapasitas <b>{formatVolume(effectiveCapacity)}</b> ({water.capacitySource})
             </span>
             <button
               type="button"
-              className="pill-btn"
-              onClick={() => deviceCommand('Reset titik kalibrasi', 'cal reset')}
+              className="pill-btn small"
+              onClick={() => deviceCommand('Reset sesi pengisian', 'session reset')}
             >
-              Reset titik
+              Reset sesi isi
             </button>
             <button
               type="button"
-              className="pill-btn"
+              className="pill-btn small"
               onClick={() => {
                 setLocalCapacity(0);
                 lsSet('toren-capacity', '0');
                 setCapDraft('');
-                setPopup({
-                  tone: 'info',
-                  title: 'Kapasitas lokal direset',
-                  message: 'Estimasi volume dari browser dimatikan. Kapasitas dari perangkat akan dipakai bila ada.',
-                });
+                deviceCommand('Reset ke default toren', 'cal reset');
               }}
             >
-              Reset kapasitas lokal
+              Reset default
             </button>
           </div>
         </section>

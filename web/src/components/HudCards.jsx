@@ -8,6 +8,7 @@ import {
   waterDistanceCm,
 } from './tank3dMath.js';
 import { formatLiterId } from '../lib/formatId.js';
+import { describeSensorTarget } from '../lib/waterMath.js';
 
 function clampNum(v, lo, hi) {
   return Math.min(hi, Math.max(lo, v));
@@ -25,6 +26,8 @@ function formatLiter(v) {
 
 export default function HudCards({
   distanceCm = null,
+  measuredCm = null,
+  sensorView = null,
   levelPercent = null,
   sensorEmptyCm = 120,
   sensorFullCm = 20,
@@ -32,21 +35,30 @@ export default function HudCards({
   stale = false,
   quality = null,
   volumeLiter = null,
+  remainingLiter = null,
   tankCapacityLiters = null,
   diameterCm = null,
 }) {
   const emptyCm = Number.isFinite(sensorEmptyCm) ? sensorEmptyCm : 120;
   const fullCm = Number.isFinite(sensorFullCm) ? sensorFullCm : 20;
-  const span = emptyCm - fullCm;
 
-  // Prefer the measured distance; fall back to deriving it from levelPercent.
+  // Prefer the measured physical distance (works for walls/objects too), then water distance.
+  const livePhysicalCm = Number.isFinite(measuredCm) ? measuredCm : distanceCm;
   const distCm = waterDistanceCm({
     levelPercent,
-    distanceCm,
+    distanceCm: livePhysicalCm,
     sensorEmptyCm: emptyCm,
     sensorFullCm: fullCm,
   });
   const hasDist = Number.isFinite(distCm);
+  const targetInfo = describeSensorTarget({
+    sensorView,
+    measuredCm: distCm,
+    distanceCm,
+    sensorEmptyCm: emptyCm,
+    sensorFullCm: fullCm,
+    valid,
+  });
 
   const zone = zoneForDistance(distCm);
   const zoneLabel =
@@ -76,8 +88,16 @@ export default function HudCards({
 
   const volumeShown = Number.isFinite(volumeLiter)
     ? volumeLiter
-    : levelPct != null && Number.isFinite(tankCapacityLiters) && tankCapacityLiters > 0
+    : targetInfo.countingWater &&
+        levelPct != null &&
+        Number.isFinite(tankCapacityLiters) &&
+        tankCapacityLiters > 0
       ? (levelPct / 100) * tankCapacityLiters
+      : null;
+  const unfilledShown = Number.isFinite(remainingLiter)
+    ? remainingLiter
+    : volumeShown != null && Number.isFinite(tankCapacityLiters) && tankCapacityLiters > 0
+      ? Math.max(0, tankCapacityLiters - volumeShown)
       : null;
 
   const coneRadius = coneRadiusCm(distCm);
@@ -92,31 +112,39 @@ export default function HudCards({
   return (
     <div className="tp-cards">
       <div className="tp-card">
-        <span className="tp-card-label">Jarak sensor</span>
+        <span className="tp-card-label">Jarak &amp; target</span>
         <span className="tp-card-value">{formatCm(distCm)}</span>
-        <span className="tp-card-note">{zoneLabel}</span>
+        <span className="tp-card-note">
+          {sensorView ? targetInfo.title : zoneLabel}
+        </span>
       </div>
 
       <div className="tp-card">
         <span className="tp-card-label">Tinggi air</span>
         <span className="tp-card-value">
-          {waterHeightCm != null ? formatCm(waterHeightCm) : '—'}
+          {targetInfo.countingWater && waterHeightCm != null ? formatCm(waterHeightCm) : '—'}
         </span>
-        {outOfCalibration && (
+        {!targetInfo.countingWater && hasDist ? (
+          <span className="tp-card-note tp-warn">Bukan permukaan air</span>
+        ) : outOfCalibration ? (
           <span className="tp-card-note tp-warn">
             {aboveFull ? 'Di atas titik penuh' : 'Di bawah titik kosong'}
           </span>
-        )}
+        ) : null}
       </div>
 
       <div className="tp-card">
-        <span className="tp-card-label">Volume air</span>
+        <span className="tp-card-label">Terisi / Belum terisi</span>
         <span className="tp-card-value">
           {volumeShown != null ? formatLiter(volumeShown) : '—'}
         </span>
-        {levelPct != null && (
-          <span className="tp-card-note">{formatPercent(levelPct)}</span>
-        )}
+        <span className="tp-card-note">
+          {unfilledShown != null
+            ? `Belum terisi ${formatLiter(unfilledShown)}${levelPct != null ? ` · ${formatPercent(levelPct)}` : ''}`
+            : levelPct != null && targetInfo.countingWater
+              ? formatPercent(levelPct)
+              : 'Menunggu target air'}
+        </span>
       </div>
 
       <div className="tp-card">
