@@ -1367,7 +1367,7 @@ export default function App() {
         tone: 'warn',
         title: 'Perangkat belum terhubung',
         message:
-          'Preset toren disimpan ke ESP32 lewat USB atau MQTT. Hubungkan perangkat dulu, atau isi angka Kosong/Penuh/Isi wadah manual.',
+          'Preset toren disimpan ke ESP32 lewat USB atau MQTT. Hubungkan perangkat dulu, atau isi angka Kosong/Penuh/Kapasitas wadah manual.',
       });
       return;
     }
@@ -1984,7 +1984,7 @@ export default function App() {
           </div>
 
           <div className="cal-row">
-            <span className="row-label">Kosong — jarak sensor ke dasar</span>
+            <span className="row-label">Kosong — jarak sensor ke dasar wadah</span>
             <span className="cal-controls">
               <button
                 type="button"
@@ -2015,7 +2015,7 @@ export default function App() {
           </div>
 
           <div className="cal-row">
-            <span className="row-label">Penuh — jarak sensor ke garis penuh</span>
+            <span className="row-label">Penuh — jarak sensor ke permukaan air 100%</span>
             <span className="cal-controls">
               <button
                 type="button"
@@ -2047,7 +2047,7 @@ export default function App() {
 
           <div className="cal-row">
             <span className="row-label">
-              Isi wadah{' '}
+              Kapasitas wadah{' '}
               <span className="row-label-sub">
                 (kosongkan = otomatis
                 {water.capacitySource && water.capacitySource !== 'otomatis'
@@ -2081,7 +2081,7 @@ export default function App() {
           </div>
 
           <div className="cal-row">
-            <span className="row-label">Relay 1 — pompa isi (GPIO26)</span>
+            <span className="row-label">Pompa isi — Relay 1 (GPIO26)</span>
             <span className={`relay-state${reading?.relay1 ? ' is-on' : ''}`}>
               <span className="relay-dot" aria-hidden="true" />
               {reading ? `${reading.relay1 ? 'ON' : 'OFF'} · ${reading.relay1Mode ?? 'manual'}` : '—'}
@@ -2111,42 +2111,11 @@ export default function App() {
             </span>
           </div>
 
-          <div className="cal-row">
-            <span className="row-label">Relay 2 (GPIO27)</span>
-            <span className={`relay-state${reading?.relay2 ? ' is-on' : ''}`}>
-              <span className="relay-dot" aria-hidden="true" />
-              {reading ? `${reading.relay2 ? 'ON' : 'OFF'} · ${reading.relay2Mode ?? 'manual'}` : '—'}
-            </span>
-            <span className="relay-actions">
-              <button
-                type="button"
-                className={`pill-btn${reading?.relay2Mode === 'auto' ? ' is-active' : ''}`}
-                onClick={() => deviceCommand('Relay 2 AUTO', 'relay2 auto')}
-              >
-                Auto
-              </button>
-              <button
-                type="button"
-                className={`pill-btn${reading != null && reading.relay2Mode !== 'auto' && reading.relay2 === true ? ' is-active' : ''}`}
-                onClick={() => deviceCommand('Relay 2 ON', 'relay2 on')}
-              >
-                ON
-              </button>
-              <button
-                type="button"
-                className={`pill-btn${reading != null && reading.relay2Mode !== 'auto' && reading.relay2 !== true ? ' is-active' : ''}`}
-                onClick={() => deviceCommand('Relay 2 OFF', 'relay2 off')}
-              >
-                OFF
-              </button>
-            </span>
-          </div>
-
           <div className="cal-row cal-row-foot">
             <span className="cap-note">
               Terisi <b>{water.filledLiters != null ? formatVolume(water.filledLiters) : '—'}</b> ·
               Sisa <b>{water.unfilledLiters != null ? formatVolume(water.unfilledLiters) : '—'}</b> ·
-              Auto R1 ≤{reading?.relayLowPct ?? 20}% ON / ≥{reading?.relayHighPct ?? 90}% OFF, R2 kebalikannya
+              Auto pompa: ON ≤{reading?.relayLowPct ?? 20}% / OFF ≥{reading?.relayHighPct ?? 90}%
             </span>
             <span className="cal-foot-actions">
               <button

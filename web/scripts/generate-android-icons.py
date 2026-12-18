@@ -1,20 +1,20 @@
-"""Generate Android launcher icons (legacy + adaptive) from the droplet logo.
+"""Generate Android launcher icons (legacy + adaptive) and splash screens
+from web/assets/icon.png (the blue-wave logo).
 
 Usage (from web/):
     python scripts/generate-android-icons.py
 
-Requires Pillow. Output goes to android/app/src/main/res/mipmap-*.
+Requires Pillow. Output goes to android/app/src/main/res/mipmap-* and
+android/app/src/main/res/drawable*/splash.png.
 """
 from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-BASE = 1024
-SS = 4  # supersampling factor for smooth edges
-TOP = (74, 168, 255)
-BOTTOM = (0, 122, 255)
-
-RES = Path(__file__).resolve().parent.parent / "android" / "app" / "src" / "main" / "res"
+WEB = Path(__file__).resolve().parent.parent
+ICON_PATH = WEB / "assets" / "icon.png"
+RES = WEB / "android" / "app" / "src" / "main" / "res"
+WHITE = (255, 255, 255)
 
 LEGACY_SIZES = {
     "mdpi": 48,
@@ -32,95 +32,72 @@ ADAPTIVE_SIZES = {
 }
 
 
-def gradient(size: int) -> Image.Image:
-    img = Image.new("RGB", (size, size))
-    draw = ImageDraw.Draw(img)
-    for y in range(size):
-        t = y / max(size - 1, 1)
-        color = tuple(int(TOP[i] + (BOTTOM[i] - TOP[i]) * t) for i in range(3))
-        draw.line([(0, y), (size, y)], fill=color)
-    return img.convert("RGBA")
+def load_icon() -> Image.Image:
+    img = Image.open(ICON_PATH).convert("RGB")
+    if img.width != img.height:
+        side = min(img.width, img.height)
+        left = (img.width - side) // 2
+        top = (img.height - side) // 2
+        img = img.crop((left, top, left + side, top + side))
+    return img
 
 
-def droplet(size: int, scale: float = 1.0, center: float = 0.5) -> Image.Image:
-    """White droplet on transparent background, supersampled."""
-    s = size * SS
-    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
+def round_icon(icon: Image.Image, size: int) -> Image.Image:
+    """Square icon masked to a circle (supersampled for smooth edges)."""
+    ss = 4
+    big = icon.resize((size * ss, size * ss), Image.LANCZOS).convert("RGBA")
+    mask = Image.new("L", (size * ss, size * ss), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size * ss - 1, size * ss - 1), fill=255)
+    big.putalpha(mask)
+    return big.resize((size, size), Image.LANCZOS)
 
-    def pt(x: float, y: float):
-        # Point in 0..1 icon space -> pixel space, scaled around the centre.
-        px = center + (x - center) * scale
-        py = center + (y - center) * scale
-        return px * s, py * s
 
-    # Smooth teardrop: Catmull-Rom spline through control points (closed loop).
-    control = [
-        (0.50, 0.14),
-        (0.57, 0.32),
-        (0.70, 0.52),
-        (0.75, 0.69),
-        (0.68, 0.84),
-        (0.50, 0.92),
-        (0.32, 0.84),
-        (0.25, 0.69),
-        (0.30, 0.52),
-        (0.43, 0.32),
-    ]
-    pts = []
-    n = len(control)
-    steps = 16
-    for i in range(n):
-        p0 = control[(i - 1) % n]
-        p1 = control[i]
-        p2 = control[(i + 1) % n]
-        p3 = control[(i + 2) % n]
-        for j in range(steps):
-            t = j / steps
-            t2 = t * t
-            t3 = t2 * t
-            x = 0.5 * (
-                2 * p1[0]
-                + (-p0[0] + p2[0]) * t
-                + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2
-                + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3
-            )
-            y = 0.5 * (
-                2 * p1[1]
-                + (-p0[1] + p2[1]) * t
-                + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2
-                + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3
-            )
-            pts.append(pt(x, y))
-    draw.polygon(pts, fill=(255, 255, 255, 255))
-    return img.resize((size, size), Image.LANCZOS)
+def adaptive_foreground(icon: Image.Image, size: int) -> Image.Image:
+    """Logo scaled inside the 66dp adaptive-icon safe zone on white."""
+    # Source logo artwork fills ~71% of the square; at 80% canvas scale the
+    # blue circle stays ~62% of 108dp, inside the 66dp safe-zone circle.
+    canvas = Image.new("RGB", (size, size), WHITE)
+    art = round(size * 0.80)
+    offset = (size - art) // 2
+    canvas.paste(icon.resize((art, art), Image.LANCZOS), (offset, offset))
+    return canvas.convert("RGBA")
+
+
+def splash_image(icon: Image.Image, width: int, height: int) -> Image.Image:
+    canvas = Image.new("RGB", (width, height), WHITE)
+    logo = round(min(width, height) * 0.24)
+    canvas.paste(icon.resize((logo, logo), Image.LANCZOS), ((width - logo) // 2, (height - logo) // 2))
+    return canvas
 
 
 def save(img: Image.Image, folder: Path, name: str) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     img.save(folder / name)
-    print(f"  {folder.name}/{name} ({img.width}x{img.height})")
+    print(f"  {folder.relative_to(RES).as_posix()}/{name} ({img.width}x{img.height})")
 
 
 def main() -> None:
-    full = gradient(BASE * SS).resize((BASE, BASE), Image.LANCZOS)
-    drop_full = droplet(BASE)
-    legacy = Image.alpha_composite(full, drop_full)
-
-    # Adaptive foreground: droplet at 62% scale (safe zone), transparent bg.
-    foreground = droplet(BASE, scale=0.62)
-    background = full
+    if not ICON_PATH.exists():
+        raise SystemExit(f"Icon source not found: {ICON_PATH}")
+    icon = load_icon()
+    print(f"Source: {ICON_PATH.relative_to(WEB).as_posix()} ({icon.width}x{icon.height})")
 
     for density, size in LEGACY_SIZES.items():
         folder = RES / f"mipmap-{density}"
-        icon = legacy.resize((size, size), Image.LANCZOS)
-        save(icon, folder, "ic_launcher.png")
-        save(icon, folder, "ic_launcher_round.png")
+        save(icon.resize((size, size), Image.LANCZOS), folder, "ic_launcher.png")
+        save(round_icon(icon, size), folder, "ic_launcher_round.png")
+
     for density, size in ADAPTIVE_SIZES.items():
         folder = RES / f"mipmap-{density}"
-        save(foreground.resize((size, size), Image.LANCZOS), folder, "ic_launcher_foreground.png")
-        save(background.resize((size, size), Image.LANCZOS), folder, "ic_launcher_background.png")
-    print("Android icons generated.")
+        save(adaptive_foreground(icon, size), folder, "ic_launcher_foreground.png")
+        save(Image.new("RGB", (size, size), WHITE), folder, "ic_launcher_background.png")
+
+    for path in sorted(RES.glob("drawable*/splash.png")):
+        with Image.open(path) as current:
+            width, height = current.size
+        save(splash_image(icon, width, height), path.parent, path.name)
+
+    print("Android icons + splash screens generated.")
 
 
 if __name__ == "__main__":

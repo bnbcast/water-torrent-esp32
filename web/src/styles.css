@@ -840,6 +840,7 @@ body::before {
   .main {
     display: grid;
     grid-template-columns: repeat(12, minmax(0, 1fr));
+    grid-auto-flow: row dense; /* isi slot kosong 5 kolom (mis. samping Riwayat) agar kartu sejajar */
     align-items: start;
   }
   .hero-grid { grid-column: 1 / -1; }
