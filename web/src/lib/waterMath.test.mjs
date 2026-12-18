@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CONTAINER_PRESETS,
+  TB_TANK_DATASHEET,
   computeSubBarLevels,
   computeWaterBreakdown,
   describeSensorTarget,
@@ -31,7 +32,7 @@ test('glass preset matches Arduino MAX_HEIGHT=8.5 cm + 2.3 cm offset math', () =
   assert.ok(Math.abs(half.unfilledLiters - 0.175) < 1e-6);
 });
 
-test('reference presets cover small glass to 4.100 L tanks with safe ultrasonic geometry', () => {
+test('reference presets cover glass, bucket, and all Penguin TB datasheet tanks up to 15.000 L', () => {
   const ids = CONTAINER_PRESETS.map((p) => p.id);
   assert.equal(new Set(ids).size, ids.length);
   for (const p of CONTAINER_PRESETS) {
@@ -40,19 +41,37 @@ test('reference presets cover small glass to 4.100 L tanks with safe ultrasonic 
     assert.ok(p.emptyCm > p.fullCm + 2, `${p.id} span`);
     assert.ok(p.liters > 0, `${p.id} liters`);
   }
-  const torenLiters = CONTAINER_PRESETS.filter((p) => p.id.startsWith('toren-')).map((p) => p.liters);
+  const tb = CONTAINER_PRESETS.filter((p) => p.model?.startsWith('TB '));
+  assert.equal(tb.length, 15);
+  const torenLiters = tb.map((p) => p.liters);
   assert.deepEqual(torenLiters, [...torenLiters].sort((a, b) => a - b));
-  for (const id of ['toren-2000', 'toren-3100', 'toren-4100']) {
-    assert.ok(CONTAINER_PRESETS.some((p) => p.id === id), id);
+  for (const id of [
+    'toren-300', 'toren-520', 'toren-650', 'toren-800', 'toren-1050',
+    'toren-1200', 'toren-1550', 'toren-2000', 'toren-2250', 'toren-3100',
+    'toren-4100', 'toren-5100', 'toren-8000', 'toren-11000', 'toren-15000',
+  ]) {
+    assert.ok(tb.some((p) => p.id === id), id);
   }
-  const largest = CONTAINER_PRESETS.find((p) => p.id === 'toren-4100');
-  assert.ok(largest.liters >= 4100);
-  assert.ok(largest.emptyCm <= 400);
-  // HC-SR04 half-angle 15 deg: cone diameter 2*d*tan(15 deg) must fit inside tank diameter.
-  for (const p of CONTAINER_PRESETS.filter((x) => x.diameterCm)) {
+  assert.equal(tb[tb.length - 1].liters, 15000);
+  // TB 2000/TB 3000 exceed the HC-SR04 400 cm range -> intentionally absent.
+  assert.ok(!CONTAINER_PRESETS.some((p) => p.liters === 19800 || p.liters === 30000));
+  for (const p of tb) {
+    assert.equal(p.sourceUrl, TB_TANK_DATASHEET.url, `${p.id} sourceUrl`);
+    assert.match(p.sourceLabel, /Penguin/);
+    // empty = catalog height − 4 cm lid/sensor allowance
+    assert.ok(Math.abs(p.emptyCm - (p.heightCm - 4)) < 0.06, `${p.id} empty vs height`);
+    // 100% water span = catalog liters / cylinder area (accurate nominal volume)
+    const nominalWaterCm = (p.liters * 1000) / (Math.PI * (p.diameterCm / 2) ** 2);
+    assert.ok(Math.abs(p.emptyCm - p.fullCm - nominalWaterCm) < 0.06, `${p.id} span vs datasheet volume`);
+    // HC-SR04 15° half-angle cone vs tank diameter: TB 80 (Ø83) is flagged narrow.
     const coneCm = 2 * p.emptyCm * Math.tan((15 * Math.PI) / 180);
-    assert.ok(coneCm < p.diameterCm, `${p.id} cone ${coneCm.toFixed(1)} vs diameter ${p.diameterCm}`);
+    if (coneCm >= p.diameterCm) {
+      assert.equal(p.coneRisk, true, `${p.id} should report coneRisk`);
+    } else {
+      assert.ok(!p.coneRisk, `${p.id} unexpected coneRisk`);
+    }
   }
+  assert.equal(CONTAINER_PRESETS.find((p) => p.id === 'toren-800').coneRisk, true);
 });
 
 test('computeSubBarLevels matches 16x2 LCD 10x5 custom character bar', () => {

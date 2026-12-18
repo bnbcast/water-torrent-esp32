@@ -2,14 +2,55 @@
 // ultrasonic target classification descriptions for the web dashboard.
 // Zero DOM/React dependencies — safe to import from Node unit tests and UI.
 
-// Reference presets, from a small glass up to a 4.000+ L house tank.
-// Straight tank dimensions (capacity, diameter, height) come from the
-// Penguin Indonesia "Catalog Residential Digital" (General Tank TB series,
-// pp. 12-13), https://penguin.id/wp-content/uploads/2026/12/Catalog-Residential-Digital-121426.pdf
-// Calibration values assume the HC-SR04 sits on the top lid facing straight
-// down: emptyCm ≈ catalog height − 4 cm (lid/lip allowance), fullCm = safe
-// air gap at the full mark. Every preset can still be corrected manually
-// with a tape measure (cal empty <cm> / cal full <cm>) from the dashboard.
+// Official Penguin Indonesia "General Tank" TB series catalog/datasheet
+// (Residential Digital Catalog 2026, pp. 12-13). Dimensions are external
+// diameter × height in cm; capacities in liters as printed by Penguin.
+export const TB_TANK_DATASHEET = {
+  title: 'Katalog Penguin Indonesia — Residential Digital 2026, TB Tank hlm. 12–13',
+  url: 'https://penguin.id/wp-content/uploads/2026/12/Catalog-Residential-Digital-121426.pdf',
+};
+
+// Sensor face sits ~4 cm below the lid top when mounted on the top lid.
+const SENSOR_LID_OFFSET_CM = 4;
+
+const round1 = (v) => Math.round(v * 10) / 10;
+const idNum = (v, digits = 1) => {
+  const [int, dec] = Number(v).toFixed(digits).split('.');
+  const intFmt = int.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  const decTrim = dec ? dec.replace(/0+$/, '') : '';
+  return decTrim ? `${intFmt},${decTrim}` : intFmt;
+};
+
+// Accurate datasheet preset: the 100% level is the height of a straight
+// cylinder holding exactly the catalog liters (V ÷ πr²) above the flat base.
+// fullCm is the remaining sensor→water gap; emptyCm = height − lid offset.
+const tbPreset = (model, liters, diameterCm, heightCm) => {
+  const emptyCm = round1(heightCm - SENSOR_LID_OFFSET_CM);
+  const waterHeightCm = round1((liters * 1000) / (Math.PI * (diameterCm / 2) ** 2));
+  const fullCm = round1(emptyCm - waterHeightCm);
+  const coneCm = 2 * emptyCm * Math.tan((15 * Math.PI) / 180);
+  const narrow = coneCm >= diameterCm;
+  const note = `Ø${idNum(diameterCm)} × ${idNum(heightCm)} cm · air 100% = ${idNum(waterHeightCm)} cm dari dasar${narrow ? ' · Ø sempit: pasang sensor tepat di tengah' : ''}`;
+  return {
+    id: `toren-${liters}`,
+    label: `${idNum(liters, 0)} L`,
+    model,
+    emptyCm,
+    fullCm,
+    liters,
+    diameterCm,
+    heightCm,
+    sourceLabel: 'Katalog Penguin TB Tank 2026 hlm. 12–13',
+    sourceUrl: TB_TANK_DATASHEET.url,
+    note,
+    ...(narrow ? { coneRisk: true } : {}),
+  };
+};
+
+// Reference presets from a small test glass up to a 15.000 L house tank.
+// TB 2000/TB 3000 (19.800/30.000 L) are omitted: their heights (412/434 cm)
+// exceed the HC-SR04 400 cm range. Every preset can still be corrected
+// manually with the tape-measure inputs (cal empty/full <cm>).
 export const CONTAINER_PRESETS = [
   {
     id: 'gelas',
@@ -17,7 +58,7 @@ export const CONTAINER_PRESETS = [
     emptyCm: 10.8,
     fullCm: 2.3,
     liters: 0.35,
-    note: 'Gelas uji tinggi air 8,5 cm · offset sensor 2,3 cm',
+    note: 'Gelas uji tinggi air 8,5 cm · offset sensor 2,3 cm (ukur manual)',
   },
   {
     id: 'ember',
@@ -25,78 +66,23 @@ export const CONTAINER_PRESETS = [
     emptyCm: 34,
     fullCm: 6,
     liters: 20,
-    note: 'Ember rumah tangga ~20 L · tinggi air 28 cm',
+    note: 'Ember rumah tangga ~20 L · tinggi air 28 cm (ukur manual)',
   },
-  {
-    id: 'toren-300',
-    label: '300 L',
-    emptyCm: 93,
-    fullCm: 12,
-    liters: 300,
-    diameterCm: 69,
-    heightCm: 97,
-    note: 'Penguin TB 32 · Ø69 × 97 cm · sensor di tutup atas',
-  },
-  {
-    id: 'toren-520',
-    label: '520 L',
-    emptyCm: 114,
-    fullCm: 18,
-    liters: 520,
-    diameterCm: 83,
-    heightCm: 118,
-    note: 'Penguin TB 55 · Ø83 × 118 cm · sensor di tutup atas',
-  },
-  {
-    id: 'toren-1050',
-    label: '1.050 L',
-    emptyCm: 138,
-    fullCm: 17,
-    liters: 1050,
-    diameterCm: 105,
-    heightCm: 142,
-    note: 'Penguin TB 110 · Ø105 × 142 cm · sensor di tutup atas',
-  },
-  {
-    id: 'toren-1550',
-    label: '1.550 L',
-    emptyCm: 164,
-    fullCm: 17,
-    liters: 1550,
-    diameterCm: 116,
-    heightCm: 168,
-    note: 'Penguin TB 160 · Ø116 × 168 cm · sensor di tutup atas',
-  },
-  {
-    id: 'toren-2000',
-    label: '2.000 L',
-    emptyCm: 152,
-    fullCm: 15,
-    liters: 2000,
-    diameterCm: 144,
-    heightCm: 156,
-    note: 'Penguin TB 200 · Ø144 × 156 cm · sensor di tutup atas',
-  },
-  {
-    id: 'toren-3100',
-    label: '3.100 L',
-    emptyCm: 224,
-    fullCm: 18,
-    liters: 3100,
-    diameterCm: 144,
-    heightCm: 228,
-    note: 'Penguin TB 300 · Ø144 × 228 cm · sensor di tutup atas',
-  },
-  {
-    id: 'toren-4100',
-    label: '4.100 L',
-    emptyCm: 223,
-    fullCm: 18,
-    liters: 4100,
-    diameterCm: 165,
-    heightCm: 227,
-    note: 'Penguin TB 400 · Ø165 × 227 cm (≈4.000 L) · sensor di tutup atas',
-  },
+  tbPreset('TB 32', 300, 69, 97),
+  tbPreset('TB 55', 520, 83, 118),
+  tbPreset('TB 70', 650, 88, 135.5),
+  tbPreset('TB 80', 800, 83, 177),
+  tbPreset('TB 110', 1050, 105, 142),
+  tbPreset('TB 120', 1200, 105, 163),
+  tbPreset('TB 160', 1550, 116, 168),
+  tbPreset('TB 200', 2000, 144, 156.4),
+  tbPreset('TB 220', 2250, 144, 175),
+  tbPreset('TB 300', 3100, 144, 228),
+  tbPreset('TB 400', 4100, 165, 227),
+  tbPreset('TB 500', 5100, 185, 235),
+  tbPreset('TB 800', 8000, 216, 264),
+  tbPreset('TB 1000', 11000, 216, 351.5),
+  tbPreset('TB 1500', 15000, 269, 317),
 ];
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));

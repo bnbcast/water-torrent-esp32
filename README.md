@@ -82,7 +82,32 @@ Setiap publish = satu burst, bukan satu ping:
 
 Persen level saja sering tidak cukup — firmware dan dashboard mendukung estimasi volume isi:
 
-- **Dashboard:** tombol preset 1 klik untuk kalibrasi + kapasitas: `Gelas`, `Ember 20 L`, lalu toren `300 L`, `520 L`, `1.050 L`, `1.550 L`, `2.000 L`, `3.100 L`, `4.100 L` (mencakup toren 4.000 L). Dimensi toren mengacu katalog resmi Penguin Indonesia *General Tank TB series* (hlm. 12–13): TB 32 Ø69×97 cm (300 L), TB 55 Ø83×118 cm (520 L), TB 110 Ø105×142 cm (1.050 L), TB 160 Ø116×168 cm (1.550 L), TB 200 Ø144×156 cm (2.000 L), TB 300 Ø144×228 cm (3.100 L), TB 400 Ø165×227 cm (4.100 L). Angka kosong/penuh preset mengasumsikan sensor terpasang di tutup atas menghadap lurus ke bawah (`emptyCm ≈ tinggi − 4 cm`, `fullCm` = celah aman 12–18 cm di bawah tutup); selalu bisa dikoreksi dengan meteran lewat input manual di dashboard atau perintah `cal empty <cm>` / `cal full <cm>` / `cal preset <kosongCm> <penuhCm> [liter]`. Input kapasitas manual desimal (0,25 L dst.) tetap tersedia hingga 100.000 L; nilai di bawah 1 L ditampilkan dalam ml. Saat perintah `cal preset` dikirim, kapasitas tersimpan di NVS device; tanpa device terhubung, kapasitas dashboard disimpan lokal di browser (`localStorage`).
+- **Dashboard:** kartu **Ukuran Wadah** berisi tombol preset 1 klik untuk kalibrasi + kapasitas: `Gelas`, `Ember 20 L`, lalu 15 toren Penguin TB dari `300 L` sampai `15.000 L`. Sumber data: *Katalog Penguin Indonesia — Catalog Residential Digital 2026*, TB Tank hlm. 12–13, <https://penguin.id/wp-content/uploads/2026/12/Catalog-Residential-Digital-121426.pdf>. Semua diameter/tinggi eksternal (cm) dan kapasitas (liter) diambil dari tabel katalog tersebut; angka preset dihitung dengan asumsi sensor HC-SR04 terpasang di tutup atas menghadap lurus ke bawah, alas toren datar, dan bentuk silinder:
+
+  - `emptyCm` = tinggi katalog − 4 cm (tebal tutup/posisi muka sensor di bawah bibir atas).
+  - `tinggi air 100%` = liter katalog × 1000 ÷ (π × (Ø/2)²) — tinggi air untuk volume nominal katalog pada penampang silinder.
+  - `fullCm` = `emptyCm` − `tinggi air 100%` — celah aman sensor ke permukaan saat 100%.
+  - Level dihitung linear terhadap jarak (`%` = posisi permukaan dalam rentang `fullCm..emptyCm`), lalu volume = `%` × kapasitas katalog; preset tidak mengoreksi bentuk lengkung bibir/dasar toren maupun penyusutan volume katalog.
+
+  | Preset | Model | Ø × tinggi (cm) | Kapasitas | Kosong (`emptyCm`) | Penuh (`fullCm`) | Tinggi air 100% | Catatan |
+  |---|---|---|---|---|---|---|---|
+  | 300 L | TB 32 | 69 × 97 | 300 L | 93,0 cm | 12,8 cm | 80,2 cm | |
+  | 520 L | TB 55 | 83 × 118 | 520 L | 114,0 cm | 17,9 cm | 96,1 cm | |
+  | 650 L | TB 70 | 88 × 135,5 | 650 L | 131,5 cm | 24,6 cm | 106,9 cm | |
+  | 800 L | TB 80 | 83 × 177 | 800 L | 173,0 cm | 25,1 cm | 147,9 cm | Ø sempit: pasang sensor tepat di tengah (kerucut pantul 15° ≈ 92,7 cm > Ø 83 cm) |
+  | 1.050 L | TB 110 | 105 × 142 | 1.050 L | 138,0 cm | 16,7 cm | 121,3 cm | |
+  | 1.200 L | TB 120 | 105 × 163 | 1.200 L | 159,0 cm | 20,4 cm | 138,6 cm | |
+  | 1.550 L | TB 160 | 116 × 168 | 1.550 L | 164,0 cm | 17,3 cm | 146,7 cm | |
+  | 2.000 L | TB 200 | 144 × 156,4 | 2.000 L | 152,4 cm | 29,6 cm | 122,8 cm | |
+  | 2.250 L | TB 220 | 144 × 175 | 2.250 L | 171,0 cm | 32,8 cm | 138,2 cm | |
+  | 3.100 L | TB 300 | 144 × 228 | 3.100 L | 224,0 cm | 33,7 cm | 190,3 cm | |
+  | 4.100 L | TB 400 | 165 × 227 | 4.100 L | 223,0 cm | 31,3 cm | 191,7 cm | mencakup toren 4.000 L |
+  | 5.100 L | TB 500 | 185 × 235 | 5.100 L | 231,0 cm | 41,3 cm | 189,7 cm | |
+  | 8.000 L | TB 800 | 216 × 264 | 8.000 L | 260,0 cm | 41,7 cm | 218,3 cm | |
+  | 11.000 L | TB 1000 | 216 × 351,5 | 11.000 L | 347,5 cm | 47,3 cm | 300,2 cm | celah penuh mulai mepet jangkauan 400 cm, tetap valid |
+  | 15.000 L | TB 1500 | 269 × 317 | 15.000 L | 313,0 cm | 49,1 cm | 263,9 cm | |
+
+  TB 2000 (19.800 L, tinggi 412 cm) dan TB 3000 (30.000 L, tinggi 434 cm) tidak dimasukkan karena jarak kosongnya melampaui jangkauan maksimum HC-SR04 400 cm; keduanya tetap bisa dikalibrasi manual dengan meteran. Toren dengan bentuk kerucut/bertingkat atau kapasitas berbeda tetap bisa memakai koreksi manual: input `Kosong`/`Penuh`/`Isi wadah` di dashboard selalu menampilkan angka aktif (mis. `120`, `20`, `798,01`); klik angka tersebut, edit, lalu tekan **Set** — atau pakai perintah `cal empty <cm>` / `cal full <cm>` / `cal preset <kosongCm> <penuhCm> [liter]`. Diagram wadah ringkas di kartu menampilkan posisi sensor, celah penuh (`fullCm`), tinggi air 100%, jarak kosong, dan nilai yang sedang terbaca. Bila perangkat belum tersambung, input tidak berubah dan muncul peringatan (tidak ada nilai palsu). Saat perintah `cal preset` diterima device, ketiga angka tersimpan di NVS dan telemetri berikutnya memperbarui input, diagram, serta catatan sumber; untuk input kapasitas manual tanpa device terhubung, nilai disimpan lokal di browser (`localStorage`).
 - **Firmware `tank <liter>`:** set kapasitas 0–100000 L (0 = estimasi volume mati). Payload mengirim `volumeLiter` = persen × kapasitas dengan presisi `%.3f` dan `tankCapacityLiters` (juga `%.3f`) agar wadah kecil tetap terbaca akurat.
 - **Firmware `tank auto <diameterCm>`:** untuk toren silinder vertikal, kapasitas dihitung dari diameter (30–300 cm) × tinggi terkalibrasi kosong→penuh.
 - **Firmware `volcal` (kalibrasi tuang):** `volcal start <liter-ember>` (ember 1–200 L) → tuang per ember, `volcal add` tiap tuangan → `volcal done [full]` membangun tabel jarak→liter (maks. 16 titik, interpolasi piecewise-linear, tersimpan di NVS). Bila tabel ada, `volumeLiter` diambil dari tabel, bukan dari persen × kapasitas.

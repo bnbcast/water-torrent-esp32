@@ -5,6 +5,7 @@ import { VIEW_DASHBOARD, VIEW_LOG, VIEW_TANK3D, VIEW_ULTRASONIC, isPageView } fr
 import NoWebGLCard from './components/NoWebGLCard.jsx';
 import {
   CONTAINER_PRESETS,
+  TB_TANK_DATASHEET,
   computeWaterBreakdown,
   formatDurationId,
 } from './lib/waterMath.js';
@@ -199,6 +200,16 @@ function parseLogLine(text) {
     raw,
   };
 }
+
+// Draft inputs track the current device/dashboard values; these helpers keep
+// the displayed text clean (no trailing .0) while still accepting decimals.
+const draftCmText = (v) => (Number.isFinite(v) ? String(Math.round(v * 10) / 10) : '');
+const draftLitersText = (v) =>
+  Number.isFinite(v) && v > 0 ? String(Math.round(v * 100) / 100) : '';
+const fmtCmId = (v) =>
+  Number.isFinite(v)
+    ? `${(Math.round(v * 10) / 10).toLocaleString('id-ID', { maximumFractionDigits: 1 })} cm`
+    : '—';
 
 function levelStatus(pct) {
   if (pct == null) return { label: 'Menunggu data', tone: 'neutral' };
@@ -905,6 +916,14 @@ export default function App() {
     };
   };
 
+  // Transport nyata ke ESP32: USB langsung, bridge USB lokal (dev), atau MQTT.
+  const hasDeviceTransport = () =>
+    Boolean(
+      (usbConnectedRef.current && usbWriterRef.current) ||
+        (bridgeWsRef.current && bridgeWsRef.current.readyState === 1) ||
+        (mqttClientRef.current && connection === 'connected'),
+    );
+
   const deviceCommand = (label, cmd) => {
     // USB terhubung: perintah dikirim langsung ke ESP32 lewat kabel USB.
     if (usbConnectedRef.current && usbWriterRef.current) {
@@ -1239,6 +1258,15 @@ export default function App() {
     effectiveCapacity > 0 && tankSpanCm > 1.5
       ? 2 * Math.sqrt((effectiveCapacity * 1000) / (Math.PI * tankSpanCm))
       : null;
+  // Input kalibrasi selalu mengikuti angka aktif (device/preset): user tinggal
+  // klik angka yang tampil (mis. 12) lalu edit dan tekan Set.
+  useEffect(() => {
+    setEmptyCmDraft(draftCmText(water.emptyCm));
+    setFullCmDraft(draftCmText(water.fullCm));
+  }, [water.emptyCm, water.fullCm]);
+  useEffect(() => {
+    setCapDraft(draftLitersText(effectiveCapacity));
+  }, [effectiveCapacity]);
   const goDashboard = () => {
     navigate(VIEW_DASHBOARD);
     requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -1290,7 +1318,7 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
   const openCapacityEditor = () => {
-    setCapDraft(effectiveCapacity ? String(Math.round(effectiveCapacity)) : '');
+    setCapDraft(draftLitersText(effectiveCapacity));
     document.getElementById('kalibrasi')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
@@ -1311,6 +1339,18 @@ export default function App() {
       });
       return;
     }
+    if (!hasDeviceTransport()) {
+      // Belum tersambung: kembalikan input ke nilai aktif, jangan pura-pura tersimpan.
+      setEmptyCmDraft(draftCmText(water.emptyCm));
+      setFullCmDraft(draftCmText(water.fullCm));
+      setPopup({
+        tone: 'warn',
+        title: 'Perangkat belum terhubung',
+        message:
+          'Titik kalibrasi disimpan di ESP32 lewat USB atau MQTT. Hubungkan perangkat dulu, lalu tekan Set lagi.',
+      });
+      return;
+    }
     deviceCommand(
       which === 'empty' ? 'Atur titik kosong (meteran)' : 'Atur titik penuh (meteran)',
       `cal ${which} ${v}`,
@@ -1318,11 +1358,23 @@ export default function App() {
   };
 
   const applyPreset = (preset) => {
+    if (!hasDeviceTransport()) {
+      // Nilai aktif tetap ditampilkan apa adanya sampai perangkat tersambung.
+      setEmptyCmDraft(draftCmText(water.emptyCm));
+      setFullCmDraft(draftCmText(water.fullCm));
+      setCapDraft(draftLitersText(effectiveCapacity));
+      setPopup({
+        tone: 'warn',
+        title: 'Perangkat belum terhubung',
+        message:
+          'Preset toren disimpan ke ESP32 lewat USB atau MQTT. Hubungkan perangkat dulu, atau isi angka Kosong/Penuh/Isi wadah manual.',
+      });
+      return;
+    }
+    // Device menyimpan preset (termasuk kapasitas) di NVS lalu mengirim
+    // telemetri baru; input mengikuti nilai aktif saat telemetri masuk.
     setLocalCapacity(0);
     lsSet('toren-capacity', '0');
-    setCapDraft(String(preset.liters));
-    setEmptyCmDraft(String(preset.emptyCm));
-    setFullCmDraft(String(preset.fullCm));
     deviceCommand(
       `Preset ${preset.label}`,
       `cal preset ${preset.emptyCm} ${preset.fullCm} ${preset.liters}`,
@@ -1844,8 +1896,11 @@ export default function App() {
             <h2>Ukuran Wadah</h2>
           </div>
           <p className="cal-hint">
-            Pilih ukuran yang paling dekat. Sensor dipasang di tutup atas menghadap air; angka preset
-            masih bisa dikoreksi dengan meteran.
+            Pilih ukuran yang paling dekat. Data toren dari{' '}
+            <a href={TB_TANK_DATASHEET.url} target="_blank" rel="noreferrer">
+              Katalog Penguin TB Tank 2026 hlm. 12–13
+            </a>
+            ; sensor di tutup atas, angka bisa dikoreksi lewat Ukur atau meteran.
           </p>
           <div className="preset-row" role="group" aria-label="Preset ukuran wadah dan toren">
             {CONTAINER_PRESETS.map((preset) => {
@@ -1857,7 +1912,7 @@ export default function App() {
                   key={preset.id}
                   type="button"
                   className={`pill-btn small preset-btn${isSelected ? ' copied' : ''}`}
-                  title={preset.note}
+                  title={`${preset.model ? `${preset.model} · ` : ''}${preset.label} · ${preset.note}${preset.sourceUrl ? ` · ${preset.sourceLabel}` : ''}`}
                   onClick={() => applyPreset(preset)}
                 >
                   {preset.label}
@@ -1867,83 +1922,162 @@ export default function App() {
           </div>
           {activePreset && (
             <p className="cal-preset-note">
-              <b>{activePreset.label}</b> — {activePreset.note}
+              <b>{activePreset.model ? `${activePreset.model} · ${activePreset.label}` : activePreset.label}</b>
+              {' — '}
+              {activePreset.note}
+              {activePreset.sourceUrl && (
+                <>
+                  {' · '}
+                  <a href={activePreset.sourceUrl} target="_blank" rel="noreferrer">
+                    {activePreset.sourceLabel}
+                  </a>
+                </>
+              )}
             </p>
           )}
 
+          <div className="cal-diagram-wrap">
+            <svg
+              className="cal-diagram"
+              viewBox="0 0 150 140"
+              role="img"
+              aria-label={`Diagram wadah: celah penuh ${water.fullCm} cm, tinggi air 100% ${water.spanCm.toFixed(1)} cm, jarak kosong sensor ke dasar ${water.emptyCm} cm, terbaca sekarang ${targetInfo.measuredCm != null ? `${targetInfo.measuredCm.toFixed(1)} cm` : 'belum ada'}`}
+            >
+              <rect x="55" y="2" width="40" height="12" rx="4" className="cd-sensor" />
+              <circle cx="65" cy="8" r="2.2" className="cd-sensor-hole" />
+              <circle cx="85" cy="8" r="2.2" className="cd-sensor-hole" />
+              <rect x="15" y="24" width="120" height="108" rx="12" className="cd-tank" />
+              <rect x="19" y="52" width="112" height="76" rx="8" className="cd-water" />
+              <line x1="15" y1="52" x2="135" y2="52" className="cd-full-line" />
+              <line x1="42" y1="16" x2="42" y2="50" className="cd-dim-full" />
+              <line x1="36" y1="16" x2="48" y2="16" className="cd-dim-full" />
+              <line x1="36" y1="50" x2="48" y2="50" className="cd-dim-full" />
+              <text x="47" y="37" className="cd-tag cd-tag-full">gap</text>
+              <line x1="118" y1="54" x2="118" y2="130" className="cd-dim-water" />
+              <line x1="112" y1="54" x2="124" y2="54" className="cd-dim-water" />
+              <line x1="112" y1="130" x2="124" y2="130" className="cd-dim-water" />
+              <text x="111" y="95" textAnchor="end" className="cd-tag cd-tag-water">air</text>
+            </svg>
+            <div className="cal-legend">
+              <div className="cal-legend-item">
+                <span className="cal-swatch gap" aria-hidden="true" />
+                <span>Celah penuh (sensor → garis)</span>
+                <b>{fmtCmId(water.fullCm)}</b>
+              </div>
+              <div className="cal-legend-item">
+                <span className="cal-swatch water" aria-hidden="true" />
+                <span>Tinggi air 100% (dasar → garis)</span>
+                <b>{fmtCmId(water.spanCm)}</b>
+              </div>
+              <div className="cal-legend-item">
+                <span className="cal-swatch empty" aria-hidden="true" />
+                <span>Jarak kosong (sensor → dasar)</span>
+                <b>{fmtCmId(water.emptyCm)}</b>
+              </div>
+              <div className="cal-legend-item cal-legend-live">
+                <span className="cal-swatch live" aria-hidden="true" />
+                <span>Terbaca sekarang</span>
+                <b>{fmtCmId(targetInfo.measuredCm)}</b>
+                <span className="cal-legend-sub">{targetInfo.title}</span>
+              </div>
+            </div>
+          </div>
+
           <div className="cal-row">
             <span className="row-label">Kosong — jarak sensor ke dasar</span>
-            <span className="row-value">{water.emptyCm} cm</span>
-            <button
-              type="button"
-              className="pill-btn"
-              disabled={targetInfo.measuredCm == null}
-              onClick={() => deviceCommand('Tangkap jarak dasar kosong', 'cal empty')}
-            >
-              Ukur
-            </button>
-            <input
-              type="number"
-              min="4.5"
-              max="400"
-              step="0.1"
-              value={emptyCmDraft}
-              onChange={(e) => setEmptyCmDraft(e.target.value)}
-              placeholder="cm"
-              aria-label="Jarak sensor ke dasar saat kosong dalam sentimeter"
-            />
-            <button type="button" className="pill-btn" onClick={() => sendCalNumeric('empty')}>
-              Set
-            </button>
+            <span className="cal-controls">
+              <button
+                type="button"
+                className="pill-btn"
+                disabled={targetInfo.measuredCm == null}
+                onClick={() => deviceCommand('Tangkap jarak dasar kosong', 'cal empty')}
+              >
+                Ukur
+              </button>
+              <span className="cal-field">
+                <input
+                  type="number"
+                  min="4.5"
+                  max="400"
+                  step="0.1"
+                  value={emptyCmDraft}
+                  onChange={(e) => setEmptyCmDraft(e.target.value)}
+                  onFocus={(e) => e.target.select()}
+                  placeholder="cm"
+                  aria-label="Jarak sensor ke dasar saat kosong dalam sentimeter"
+                />
+                <span className="cal-unit">cm</span>
+              </span>
+              <button type="button" className="pill-btn" onClick={() => sendCalNumeric('empty')}>
+                Set
+              </button>
+            </span>
           </div>
 
           <div className="cal-row">
             <span className="row-label">Penuh — jarak sensor ke garis penuh</span>
-            <span className="row-value">{water.fullCm} cm</span>
-            <button
-              type="button"
-              className="pill-btn"
-              disabled={targetInfo.measuredCm == null}
-              onClick={() => deviceCommand('Tangkap celah aman penuh', 'cal full')}
-            >
-              Ukur
-            </button>
-            <input
-              type="number"
-              min="2"
-              max="395"
-              step="0.1"
-              value={fullCmDraft}
-              onChange={(e) => setFullCmDraft(e.target.value)}
-              placeholder="cm"
-              aria-label="Jarak sensor ke garis penuh dalam sentimeter"
-            />
-            <button type="button" className="pill-btn" onClick={() => sendCalNumeric('full')}>
-              Set
-            </button>
+            <span className="cal-controls">
+              <button
+                type="button"
+                className="pill-btn"
+                disabled={targetInfo.measuredCm == null}
+                onClick={() => deviceCommand('Tangkap celah aman penuh', 'cal full')}
+              >
+                Ukur
+              </button>
+              <span className="cal-field">
+                <input
+                  type="number"
+                  min="2"
+                  max="395"
+                  step="0.1"
+                  value={fullCmDraft}
+                  onChange={(e) => setFullCmDraft(e.target.value)}
+                  onFocus={(e) => e.target.select()}
+                  placeholder="cm"
+                  aria-label="Jarak sensor ke garis penuh dalam sentimeter"
+                />
+                <span className="cal-unit">cm</span>
+              </span>
+              <button type="button" className="pill-btn" onClick={() => sendCalNumeric('full')}>
+                Set
+              </button>
+            </span>
           </div>
 
           <div className="cal-row">
-            <span className="row-label">Isi wadah (kosongkan = otomatis)</span>
-            <span className="row-value">
-              {formatVolume(effectiveCapacity)} ({water.capacitySource})
+            <span className="row-label">
+              Isi wadah{' '}
+              <span className="row-label-sub">
+                (kosongkan = otomatis
+                {water.capacitySource && water.capacitySource !== 'otomatis'
+                  ? ` · ${water.capacitySource}`
+                  : ''}
+                )
+              </span>
             </span>
-            <input
-              id="cap-input"
-              type="number"
-              min="0.1"
-              step="0.05"
-              value={capDraft}
-              onChange={(e) => setCapDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') commitCapacity(capDraft);
-              }}
-              placeholder="liter"
-              aria-label="Kapasitas wadah dalam liter"
-            />
-            <button type="button" className="pill-btn" onClick={() => commitCapacity(capDraft)}>
-              Set
-            </button>
+            <span className="cal-controls">
+              <span className="cal-field">
+                <input
+                  id="cap-input"
+                  type="number"
+                  min="0.1"
+                  step="any"
+                  value={capDraft}
+                  onChange={(e) => setCapDraft(e.target.value)}
+                  onFocus={(e) => e.target.select()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') commitCapacity(capDraft);
+                  }}
+                  placeholder="otomatis"
+                  aria-label="Kapasitas wadah dalam liter"
+                />
+                <span className="cal-unit">L</span>
+              </span>
+              <button type="button" className="pill-btn" onClick={() => commitCapacity(capDraft)}>
+                Set
+              </button>
+            </span>
           </div>
 
           <div className="cal-row">
@@ -2028,7 +2162,9 @@ export default function App() {
                 onClick={() => {
                   setLocalCapacity(0);
                   lsSet('toren-capacity', '0');
-                  setCapDraft('');
+                  setEmptyCmDraft(draftCmText(water.emptyCm));
+                  setFullCmDraft(draftCmText(water.fullCm));
+                  setCapDraft(draftLitersText(effectiveCapacity));
                   deviceCommand('Reset ke default toren', 'cal reset');
                 }}
               >
