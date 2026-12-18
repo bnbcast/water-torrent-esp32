@@ -31,6 +31,30 @@ test('glass preset matches Arduino MAX_HEIGHT=8.5 cm + 2.3 cm offset math', () =
   assert.ok(Math.abs(half.unfilledLiters - 0.175) < 1e-6);
 });
 
+test('reference presets cover small glass to 4.100 L tanks with safe ultrasonic geometry', () => {
+  const ids = CONTAINER_PRESETS.map((p) => p.id);
+  assert.equal(new Set(ids).size, ids.length);
+  for (const p of CONTAINER_PRESETS) {
+    assert.ok(p.emptyCm >= 4.5 && p.emptyCm <= 400, `${p.id} emptyCm`);
+    assert.ok(p.fullCm >= 2 && p.fullCm <= 395, `${p.id} fullCm`);
+    assert.ok(p.emptyCm > p.fullCm + 2, `${p.id} span`);
+    assert.ok(p.liters > 0, `${p.id} liters`);
+  }
+  const torenLiters = CONTAINER_PRESETS.filter((p) => p.id.startsWith('toren-')).map((p) => p.liters);
+  assert.deepEqual(torenLiters, [...torenLiters].sort((a, b) => a - b));
+  for (const id of ['toren-2000', 'toren-3100', 'toren-4100']) {
+    assert.ok(CONTAINER_PRESETS.some((p) => p.id === id), id);
+  }
+  const largest = CONTAINER_PRESETS.find((p) => p.id === 'toren-4100');
+  assert.ok(largest.liters >= 4100);
+  assert.ok(largest.emptyCm <= 400);
+  // HC-SR04 half-angle 15 deg: cone diameter 2*d*tan(15 deg) must fit inside tank diameter.
+  for (const p of CONTAINER_PRESETS.filter((x) => x.diameterCm)) {
+    const coneCm = 2 * p.emptyCm * Math.tan((15 * Math.PI) / 180);
+    assert.ok(coneCm < p.diameterCm, `${p.id} cone ${coneCm.toFixed(1)} vs diameter ${p.diameterCm}`);
+  }
+});
+
 test('computeSubBarLevels matches 16x2 LCD 10x5 custom character bar', () => {
   assert.deepEqual(computeSubBarLevels(0, 10), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
   assert.deepEqual(computeSubBarLevels(100, 10), [5, 5, 5, 5, 5, 5, 5, 5, 5, 5]);

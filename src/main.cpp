@@ -197,9 +197,12 @@ static const int LED_PIN = 2;
 static const int LCD_SDA_PIN = 21;  // I2C SDA standar ESP32 (opsional: LCD 16x2 PCF8574 0x27/0x3F)
 static const int LCD_SCL_PIN = 22;  // I2C SCL standar ESP32
 static const int RELAY1_PIN = 26;   // IN1 modul relay SRD-05VDC (pompa isi)
-static const int RELAY2_PIN = 27;   // IN2 modul relay SRD-05VDC (kuras/aux)
+static const int RELAY2_PIN = 27;   // IN2 modul relay SRD-05VDC (output bebas/aux)
 static const bool RELAY_ACTIVE_LOW = true;  // modul SRD biru: IN LOW = relay ON
-static const unsigned long RELAY_AUTO_MAX_RUN_MS = 30UL * 60UL * 1000UL;  // pengaman pompa auto
+// Pengaman pompa auto: cukup untuk toren 4.000 L (2.800 L butuh ~1–2 jam),
+// tetapi berhenti cepat bila pompa kering/macet (level tidak bergerak).
+static const unsigned long RELAY_AUTO_STALL_MS = 10UL * 60UL * 1000UL;       // 10 menit tanpa kemajuan
+static const unsigned long RELAY_AUTO_MAX_RUN_MS = 4UL * 60UL * 60UL * 1000UL;  // batas total 4 jam
 static const unsigned long PUBLISH_INTERVAL_MS = 2000;
 static const unsigned long PING_TIMEOUT_US = 25000;  // ~4.3 m
 static const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
@@ -384,6 +387,8 @@ static void logf(LogLevel lvl, const char *tag, const char *fmt, ...) {
 static bool relayOn[2] = {false, false};
 static unsigned long relayOnSinceMs[2] = {0, 0};
 static bool relayAutoLatch[2] = {false, false};  // timeout auto: tetap OFF s.d. level aman
+static float relayProgressPct[2] = {NAN, NAN};   // level terakhir saat relay auto ON (deteksi macet)
+static unsigned long relayProgressMs[2] = {0, 0};
 
 static const char *relayModeStr(int idx) {
   return ((idx == 0 ? cfg.relay1Mode : cfg.relay2Mode) == 1) ? "auto" : "manual";
@@ -392,8 +397,16 @@ static const char *relayModeStr(int idx) {
 static void relayApply(int idx, bool on, const char *why) {
   const int pin = (idx == 0) ? RELAY1_PIN : RELAY2_PIN;
   digitalWrite(pin, (RELAY_ACTIVE_LOW ? !on : on) ? HIGH : LOW);
-  if (on && !relayOn[idx]) relayOnSinceMs[idx] = millis();
-  if (!on) relayOnSinceMs[idx] = 0;
+  if (on && !relayOn[idx]) {
+    relayOnSinceMs[idx] = millis();
+    relayProgressMs[idx] = millis();
+    relayProgressPct[idx] = NAN;
+  }
+  if (!on) {
+    relayOnSinceMs[idx] = 0;
+    relayProgressMs[idx] = 0;
+    relayProgressPct[idx] = NAN;
+  }
   relayOn[idx] = on;
   LOGI("RELAY", "Relay%d %s (%s) mode=%s", idx + 1, on ? "ON" : "OFF", why, relayModeStr(idx));
 }
@@ -408,7 +421,12 @@ static void relaySetManual(int idx, bool on) {
 static void relaySetAuto(int idx) {
   if (idx == 0) cfg.relay1Mode = 1; else cfg.relay2Mode = 1;
   relayAutoLatch[idx] = false;
-  LOGI("RELAY", "Relay%d mode AUTO (isi <=%.0f%% / mati >=%.0f%%).", idx + 1,
+  relayProgressPct[idx] = NAN;
+  if (relayOn[idx]) {
+    relayOnSinceMs[idx] = millis();
+    relayProgressMs[idx] = millis();
+  }
+  LOGI("RELAY", "Relay%d mode AUTO (ambang %.0f%% / %.0f%%; relay2 kebalikannya).", idx + 1,
        (double)cfg.relayLowPct, (double)cfg.relayHighPct);
 }
 
@@ -419,11 +437,14 @@ static void relayInitOff() {
   digitalWrite(RELAY2_PIN, RELAY_ACTIVE_LOW ? HIGH : LOW);
   relayOn[0] = relayOn[1] = false;
   relayOnSinceMs[0] = relayOnSinceMs[1] = 0;
+  relayProgressMs[0] = relayProgressMs[1] = 0;
+  relayProgressPct[0] = relayProgressPct[1] = NAN;
 }
 
 // Dipanggil tiap publishLevel dengan level segar terverifikasi. Sensor tidak
 // menghitung air (tembok/langit/no-echo/dll) -> relay auto selalu OFF.
 static void updateRelaysAuto(bool freshWater, float levelPct) {
+  const unsigned long nowMs = millis();
   for (int idx = 0; idx < 2; idx++) {
     const bool isAuto = ((idx == 0 ? cfg.relay1Mode : cfg.relay2Mode) == 1);
     if (!isAuto) continue;
@@ -432,19 +453,39 @@ static void updateRelaysAuto(bool freshWater, float levelPct) {
       if (idx == 0) {  // pompa isi: ON di rendah, OFF di penuh
         if (levelPct >= cfg.relayHighPct) relayAutoLatch[idx] = false;
         want = relayOn[idx] ? (levelPct < cfg.relayHighPct) : (levelPct <= cfg.relayLowPct);
-      } else {         // kuras: ON di penuh, OFF di rendah
+      } else {         // output kedua: ON di penuh, OFF di rendah
         if (levelPct <= cfg.relayLowPct) relayAutoLatch[idx] = false;
         want = relayOn[idx] ? (levelPct > cfg.relayLowPct) : (levelPct >= cfg.relayHighPct);
       }
+      // Saat relay auto ON, catat level dan waktu selama level bergerak ke arah
+      // target. Level yang mandek >10 menit (pompa kering/macet) -> berhenti.
+      if (relayOn[idx] && want) {
+        const bool firstTrack = isnan(relayProgressPct[idx]);
+        const bool progressing =
+            firstTrack || (idx == 0 ? (levelPct >= relayProgressPct[idx] + 0.5f)
+                                    : (levelPct <= relayProgressPct[idx] - 0.5f));
+        if (progressing) {
+          relayProgressPct[idx] = levelPct;
+          relayProgressMs[idx] = nowMs;
+        }
+      }
       if (relayAutoLatch[idx]) want = false;
       if (want && relayOn[idx] && relayOnSinceMs[idx] != 0 &&
-          (millis() - relayOnSinceMs[idx] > RELAY_AUTO_MAX_RUN_MS)) {
+          (nowMs - relayOnSinceMs[idx] > RELAY_AUTO_MAX_RUN_MS)) {
         relayAutoLatch[idx] = true;
         want = false;
         LOGW("RELAY",
-             "Relay%d auto berhenti: menyala terus >%lu menit (pengaman pompa). "
-             "Aktif lagi otomatis setelah level mencapai zona aman.",
+             "Relay%d auto berhenti: total menyala >%lu menit (pengaman pompa). "
+             "Aktif lagi setelah level aman atau pilih mode Auto lagi.",
              idx + 1, (unsigned long)(RELAY_AUTO_MAX_RUN_MS / 60000UL));
+      } else if (want && relayOn[idx] && relayProgressMs[idx] != 0 &&
+                 (nowMs - relayProgressMs[idx] > RELAY_AUTO_STALL_MS)) {
+        relayAutoLatch[idx] = true;
+        want = false;
+        LOGW("RELAY",
+             "Relay%d auto berhenti: level tidak bergerak >%lu menit (pompa kering/macet?). "
+             "Cek pompa, lalu pilih mode Auto lagi.",
+             idx + 1, (unsigned long)(RELAY_AUTO_STALL_MS / 60000UL));
       }
     } else {
       relayAutoLatch[idx] = false;  // sensor pulih -> evaluasi ulang dari awal
@@ -1097,6 +1138,10 @@ static float lastPublishedLevelPct = NAN;
 static float lastPublishedDistanceCm = NAN;
 static const char *lastPublishedSensorView = "";
 static const char *lastPublishedFlowState = "";
+static bool lastPublishedRelayOn[2] = {false, false};
+static uint8_t lastPublishedRelayMode[2] = {0, 0};
+static float lastPublishedRelayLowPct = 20.0f;
+static float lastPublishedRelayHighPct = 90.0f;
 static unsigned long lastPublishedMs = 0;
 static bool immediateMeasureRequested = false;
 
@@ -2597,9 +2642,15 @@ static void publishLevel() {
                             (!hasPublished || isnan(lastPublishedLevelPct) ||
                              fabsf(levelPct - lastPublishedLevelPct) >= 0.4f ||
                              fabsf(stableDistanceCm - lastPublishedDistanceCm) >= 0.8f);
+  const bool relayChanged = relayOn[0] != lastPublishedRelayOn[0] ||
+                            relayOn[1] != lastPublishedRelayOn[1] ||
+                            cfg.relay1Mode != lastPublishedRelayMode[0] ||
+                            cfg.relay2Mode != lastPublishedRelayMode[1] ||
+                            cfg.relayLowPct != lastPublishedRelayLowPct ||
+                            cfg.relayHighPct != lastPublishedRelayHighPct;
   const bool shouldPublish = !hasPublished || currentValid != lastPublishedValid ||
                              stale != lastPublishedStale || viewChanged || levelChanged ||
-                             (gFlowState != FlowState::STABLE) || realtimeMode ||
+                             relayChanged || (gFlowState != FlowState::STABLE) || realtimeMode ||
                              (burstEndMs - lastPublishedMs >= 60000UL);
 #endif
   if (!shouldPublish) {
@@ -2615,6 +2666,12 @@ static void publishLevel() {
     lastPublishedDistanceCm = (hasStableDistance && countingWater) ? stableDistanceCm : NAN;
     lastPublishedSensorView = sensorView;
     lastPublishedFlowState = flowStateStr;
+    lastPublishedRelayOn[0] = relayOn[0];
+    lastPublishedRelayOn[1] = relayOn[1];
+    lastPublishedRelayMode[0] = cfg.relay1Mode;
+    lastPublishedRelayMode[1] = cfg.relay2Mode;
+    lastPublishedRelayLowPct = cfg.relayLowPct;
+    lastPublishedRelayHighPct = cfg.relayHighPct;
     lastPublishedMs = millis();
     LOGD("MQTT", "Publish OK (%u byte) -> %s", (unsigned)strlen(payload), cfg.mqttTopic.c_str());
     if (currentValid) {
@@ -2879,7 +2936,7 @@ static void handleSerialCommand(char *line) {
     immediateMeasureRequested = true;
     LOGI("CAL", "Auto-kalibrasi adaptif %s.", cfg.autoCal ? "AKTIF" : "MATI");
   } else if (strcmp(line, "relay show") == 0 || strcmp(line, "relays") == 0) {
-    LOGI("RELAY", "R1 isi (GPIO%d) %s mode=%s | R2 kuras (GPIO%d) %s mode=%s | ambang auto: isi <=%.0f%% mati >=%.0f%%",
+    LOGI("RELAY", "R1 isi (GPIO%d) %s mode=%s | R2 (GPIO%d) %s mode=%s | ambang auto: isi <=%.0f%% mati >=%.0f%%",
          RELAY1_PIN, relayOn[0] ? "ON" : "OFF", relayModeStr(0),
          RELAY2_PIN, relayOn[1] ? "ON" : "OFF", relayModeStr(1),
          (double)cfg.relayLowPct, (double)cfg.relayHighPct);
@@ -2889,12 +2946,15 @@ static void handleSerialCommand(char *line) {
     if (strcmp(arg, "on") == 0) {
       relaySetManual(idx, true);   // interlock: relay lain dipaksa OFF
       saveConfig();
+      immediateMeasureRequested = true;
     } else if (strcmp(arg, "off") == 0) {
       relaySetManual(idx, false);
       saveConfig();
+      immediateMeasureRequested = true;
     } else if (strcmp(arg, "auto") == 0) {
       relaySetAuto(idx);
       saveConfig();
+      immediateMeasureRequested = true;
     } else {
       LOGW("RELAY", "Format: relay%d on|off|auto", idx + 1);
     }
@@ -2903,8 +2963,12 @@ static void handleSerialCommand(char *line) {
     if (sscanf(line + 17, "%f %f", &lo, &hi) == 2 && lo >= 0.0f && hi <= 100.0f && hi - lo >= 5.0f) {
       cfg.relayLowPct = lo;
       cfg.relayHighPct = hi;
+      relayAutoLatch[0] = relayAutoLatch[1] = false;
+      relayProgressPct[0] = relayProgressPct[1] = NAN;
+      relayProgressMs[0] = relayProgressMs[1] = millis();
       saveConfig();
-      LOGI("RELAY", "Ambang auto disimpan: relay1 isi ON <=%.0f%% mati >=%.0f%% (relay2 kuras kebalikannya).",
+      immediateMeasureRequested = true;
+      LOGI("RELAY", "Ambang auto disimpan: relay1 isi ON <=%.0f%% mati >=%.0f%% (relay2 kebalikannya).",
            (double)lo, (double)hi);
     } else {
       LOGW("RELAY", "Format: relay thresholds <rendah persen> <tinggi persen>, contoh: relay thresholds 20 90 (selisih >= 5).");

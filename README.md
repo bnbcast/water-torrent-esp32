@@ -53,7 +53,7 @@ Di CI, `src/secrets.h` firmware **digenerate otomatis** dari repo variables `VIT
 
 ```
 HC-SR04: VCC -> 5V | TRIG -> GPIO13 | ECHO -> GPIO14 LEWAT divider 1k/2k (sensor 5V, ESP32 3.3V!) | GND bersama
-Relay SRD-05VDC x2 (opsional, otomasi pompa): VCC -> 5V (daya >=1A disarankan) | GND bersama | IN1 -> GPIO26 (pompa isi) | IN2 -> GPIO27 (kuras) — modul aktif LOW (IN LOW = ON), kontak 10A/250VAC resistif saja: pompa induktif <=~3A + RC snubber + sekring, wiring 220V terpisah dari sisi SELV dan tidak boleh disentuh saat bertegangan
+Relay SRD-05VDC x2 (opsional, otomasi pompa): VCC -> 5V (daya >=1A disarankan) | GND bersama | IN1 -> GPIO26 (pompa isi) | IN2 -> GPIO27 (output bebas, mis. pompa buang) — modul aktif LOW (IN LOW = ON), kontak 10A/250VAC resistif saja: pompa induktif <=~3A + RC snubber + sekring, wiring 220V terpisah dari sisi SELV dan tidak boleh disentuh saat bertegangan
 ```
 
 ```powershell
@@ -82,7 +82,7 @@ Setiap publish = satu burst, bukan satu ping:
 
 Persen level saja sering tidak cukup — firmware dan dashboard mendukung estimasi volume isi:
 
-- **Dashboard:** preset kapasitas `250 ml`, `500 L`, `750 L`, `1000 L`, `1250 L`, `1500 L`, `2000 L`, `3000 L`, `4000 L`, plus input manual desimal (0,25 L / 0,5 L / 1 L dst.) hingga 100.000 L. Nilai di bawah 1 L ditampilkan dalam ml (mis. `250 ml`), selebihnya dalam liter. Kapasitas dashboard disimpan **lokal di browser** (`localStorage`, didahulukan atas nilai device) — tidak dikirim ke firmware; perintah firmware `tank <liter>` (via serial/MQTT manual) yang menyimpan kapasitas ke NVS device.
+- **Dashboard:** tombol preset 1 klik untuk kalibrasi + kapasitas: `Gelas`, `Ember 20 L`, lalu toren `300 L`, `520 L`, `1.050 L`, `1.550 L`, `2.000 L`, `3.100 L`, `4.100 L` (mencakup toren 4.000 L). Dimensi toren mengacu katalog resmi Penguin Indonesia *General Tank TB series* (hlm. 12–13): TB 32 Ø69×97 cm (300 L), TB 55 Ø83×118 cm (520 L), TB 110 Ø105×142 cm (1.050 L), TB 160 Ø116×168 cm (1.550 L), TB 200 Ø144×156 cm (2.000 L), TB 300 Ø144×228 cm (3.100 L), TB 400 Ø165×227 cm (4.100 L). Angka kosong/penuh preset mengasumsikan sensor terpasang di tutup atas menghadap lurus ke bawah (`emptyCm ≈ tinggi − 4 cm`, `fullCm` = celah aman 12–18 cm di bawah tutup); selalu bisa dikoreksi dengan meteran lewat input manual di dashboard atau perintah `cal empty <cm>` / `cal full <cm>` / `cal preset <kosongCm> <penuhCm> [liter]`. Input kapasitas manual desimal (0,25 L dst.) tetap tersedia hingga 100.000 L; nilai di bawah 1 L ditampilkan dalam ml. Saat perintah `cal preset` dikirim, kapasitas tersimpan di NVS device; tanpa device terhubung, kapasitas dashboard disimpan lokal di browser (`localStorage`).
 - **Firmware `tank <liter>`:** set kapasitas 0–100000 L (0 = estimasi volume mati). Payload mengirim `volumeLiter` = persen × kapasitas dengan presisi `%.3f` dan `tankCapacityLiters` (juga `%.3f`) agar wadah kecil tetap terbaca akurat.
 - **Firmware `tank auto <diameterCm>`:** untuk toren silinder vertikal, kapasitas dihitung dari diameter (30–300 cm) × tinggi terkalibrasi kosong→penuh.
 - **Firmware `volcal` (kalibrasi tuang):** `volcal start <liter-ember>` (ember 1–200 L) → tuang per ember, `volcal add` tiap tuangan → `volcal done [full]` membangun tabel jarak→liter (maks. 16 titik, interpolasi piecewise-linear, tersimpan di NVS). Bila tabel ada, `volumeLiter` diambil dari tabel, bukan dari persen × kapasitas.
@@ -191,14 +191,14 @@ Serial monitor juga command shell:
 | `power` / `listrik` | tegangan input/baterai (bila divider terpasang) + suhu chip |
 | `time` | paksa sinkronisasi NTP sekarang |
 | `tank` / `tank <liter>` / `tank auto <diameterCm>` / `tank reset` | tampilkan kapasitas / atur kapasitas 0–100000 L / dari diameter 30–300 cm / reset ke 0 |
-| `cal` / `cal show` / `cal empty [cm]` / `cal full [cm]` / `cal reset` | tampilkan kalibrasi / titik aktif / simpan pengukuran stabil — atau jarak meteran `<cm>` — sebagai titik kosong/penuh / reset ke default |
+| `cal` / `cal show` / `cal empty [cm]` / `cal full [cm]` / `cal preset <kosongCm> <penuhCm> [liter]` / `cal reset` | tampilkan kalibrasi / titik aktif / simpan pengukuran stabil — atau jarak meteran `<cm>` — sebagai titik kosong/penuh / terapkan preset kosong+penuh+kapasitas sekaligus / reset ke default |
 | `volcal start <liter-ember>` / `volcal add` / `volcal done [full]` / `volcal show` / `volcal reset` | kalibrasi tuang jarak→liter (`add` menolak jarak yang tidak lebih kecil dari titik sebelumnya) |
 | `ota` | periksa & unduh firmware terbaru dari GitHub Releases |
 | `ping` / `ping <teks>` | log diagnostik / gema teks apa adanya dengan tag `PONG` ke log MQTT (tes jalur perintah) |
 | `loglevel ERROR\|WARN\|INFO\|DEBUG` | ubah level log runtime |
 | `realtime on\|off` | publish tiap burst (~1-2 dtk, default aktif) / hemat: hanya saat berubah + heartbeat 60 dtk |
-| `relay1 on\|off\|auto` / `relay2 on\|off\|auto` | kontrol relay SRD (isi/kuras): manual on/off atau auto mengikuti ambang level; interlock — satu ON memaksa lain OFF; boot selalu OFF (fail-safe) |
-| `relay thresholds <rendah%> <tinggi%>` | ambang auto (default 20/90): relay1 isi ON ≤rendah, OFF ≥tinggi; relay2 kuras kebalikannya; maks. nyala auto 30 menit lalu berhenti sampai level aman |
+| `relay1 on\|off\|auto` / `relay2 on\|off\|auto` | kontrol relay SRD: relay 1 = pompa isi, relay 2 = output bebas (mis. pompa buang/lampu); manual on/off atau auto mengikuti ambang level; interlock — satu ON memaksa lain OFF; boot selalu OFF (fail-safe) |
+| `relay thresholds <rendah%> <tinggi%>` | ambang auto (default 20/90): relay1 isi ON ≤rendah, OFF ≥tinggi; relay2 kebalikannya (ON ≥tinggi, OFF ≤rendah). Pengaman auto: berhenti bila level tidak bergerak >10 menit atau total menyala >4 jam (cukup untuk toren 4.000 L), lalu terkunci OFF sampai level aman atau mode Auto dipilih lagi |
 | `restart` | restart ESP32 |
 
 Perintah yang sama juga diterima lewat MQTT `toren/cmd` (payload teks polos, mis. `ota`, `ping`, `tank 1000` — dan bentuk lama `{"action":"ota"}` tetap dikenali).
