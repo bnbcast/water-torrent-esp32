@@ -1839,57 +1839,6 @@ export default function App() {
 
         {/* 3D hanya di halaman khusus #/3d dan #/ultrasonic — tidak ada panel 3D di dashboard. */}
 
-        <section className="card grouped stats-section" aria-label="Detail pengukuran">
-          <div className="group-row">
-            <span className="row-icon blue">{Icons.ruler}</span>
-            <span className="row-label">Jarak ultrasonik (nyata)</span>
-            <span className="row-value">
-              {targetInfo.measuredCm != null
-                ? `${targetInfo.measuredCm.toFixed(1)} cm · ${targetInfo.title}`
-                : targetInfo.kind === 'langit'
-                  ? '> 400 cm · Langit / terbuka'
-                  : '—'}
-            </span>
-          </div>
-          <div className="group-row">
-            <span className="row-icon teal">{Icons.waves}</span>
-            <span className="row-label">Tinggi air / Sisa ruang</span>
-            <span className="row-value">
-              {water.filledCm != null && water.unfilledCm != null
-                ? `${water.filledCm.toFixed(1)} cm isi · ${water.unfilledCm.toFixed(1)} cm kosong`
-                : '—'}
-            </span>
-          </div>
-          <div className="group-row">
-            <span className="row-icon purple">{Icons.droplet}</span>
-            <span className="row-label">Kapasitas total ({water.capacitySource})</span>
-            <button
-              type="button"
-              className="row-value cap-edit-btn"
-              title="Klik untuk memilih ukuran wadah/toren atau mengubah kapasitas"
-              aria-label="Ubah kapasitas toren"
-              onClick={openCapacityEditor}
-            >
-              {effectiveCapacity > 0 ? formatVolume(effectiveCapacity) : '— L'}
-              <span className="cap-edit-icon" aria-hidden="true">{Icons.edit}</span>
-            </button>
-          </div>
-          <div className="group-row">
-            <span className="row-icon green">{Icons.chart}</span>
-            <span className="row-label">Ringkasan hari ini</span>
-            <span className="row-value">
-              {reading?.todayFilledLiter != null || reading?.todayUsedLiter != null
-                ? `+${formatVolume(reading?.todayFilledLiter ?? 0)} diisi · -${formatVolume(reading?.todayUsedLiter ?? 0)} dipakai`
-                : '—'}
-            </span>
-          </div>
-          <div className="group-row last">
-            <span className="row-icon orange">{Icons.clock}</span>
-            <span className="row-label">Uptime alat</span>
-            <span className="row-value">{formatUptime(reading?.uptimeMs)}</span>
-          </div>
-        </section>
-
         <section id="kalibrasi" className="card grouped cal-card" aria-label="Pengaturan ukuran wadah">
           <div className="events-head">
             <h2>Ukuran Wadah</h2>
@@ -2150,6 +2099,57 @@ export default function App() {
           <p className="secondary-text log-note">
             50 event terakhir · log lengkap (filter/cari/unduh) di <a href="#/log">halaman Log Serial</a>
           </p>
+        </section>
+
+        <section className="card grouped stats-section" aria-label="Detail pengukuran">
+          <div className="group-row">
+            <span className="row-icon blue">{Icons.ruler}</span>
+            <span className="row-label">Jarak ultrasonik (nyata)</span>
+            <span className="row-value">
+              {targetInfo.measuredCm != null
+                ? `${targetInfo.measuredCm.toFixed(1)} cm · ${targetInfo.title}`
+                : targetInfo.kind === 'langit'
+                  ? '> 400 cm · Langit / terbuka'
+                  : '—'}
+            </span>
+          </div>
+          <div className="group-row">
+            <span className="row-icon teal">{Icons.waves}</span>
+            <span className="row-label">Tinggi air / Sisa ruang</span>
+            <span className="row-value">
+              {water.filledCm != null && water.unfilledCm != null
+                ? `${water.filledCm.toFixed(1)} cm isi · ${water.unfilledCm.toFixed(1)} cm kosong`
+                : '—'}
+            </span>
+          </div>
+          <div className="group-row">
+            <span className="row-icon purple">{Icons.droplet}</span>
+            <span className="row-label">Kapasitas total ({water.capacitySource})</span>
+            <button
+              type="button"
+              className="row-value cap-edit-btn"
+              title="Klik untuk memilih ukuran wadah/toren atau mengubah kapasitas"
+              aria-label="Ubah kapasitas toren"
+              onClick={openCapacityEditor}
+            >
+              {effectiveCapacity > 0 ? formatVolume(effectiveCapacity) : '— L'}
+              <span className="cap-edit-icon" aria-hidden="true">{Icons.edit}</span>
+            </button>
+          </div>
+          <div className="group-row">
+            <span className="row-icon green">{Icons.chart}</span>
+            <span className="row-label">Ringkasan hari ini</span>
+            <span className="row-value">
+              {reading?.todayFilledLiter != null || reading?.todayUsedLiter != null
+                ? `+${formatVolume(reading?.todayFilledLiter ?? 0)} diisi · -${formatVolume(reading?.todayUsedLiter ?? 0)} dipakai`
+                : '—'}
+            </span>
+          </div>
+          <div className="group-row last">
+            <span className="row-icon orange">{Icons.clock}</span>
+            <span className="row-label">Uptime alat</span>
+            <span className="row-value">{formatUptime(reading?.uptimeMs)}</span>
+          </div>
         </section>
 
         <section id="perangkat" className="card grouped" aria-label="Perangkat">
