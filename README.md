@@ -298,6 +298,16 @@ Penandatanganan debug memakai keystore lokal `web/android/keystore/debug.p12` bi
 
 Catatan unduhan: artifact di halaman Actions selalu berupa ZIP (batasan GitHub). Untuk file `.apk` langsung tanpa ZIP, APK terbaru selalu terpublish di release bergulir: <https://github.com/bnbcast/water-torrent-esp32/releases/download/latest-apk/toren-level.apk> (diperbarui otomatis tiap push ke `main`).
 
+## Firebase (nonaktif sementara)
+
+Sinkronisasi cloud (login Google + Firestore untuk pengaturan & histori) sedang **dinonaktifkan**. Kode tetap ada di `web/src/firebase.js` dan `web/src/lib/cloudSync.js`, tetapi tanpa konfigurasi semua fitur cloud menjadi no-op dan tombol Cloud disembunyikan - dashboard, USB, dan MQTT tetap berjalan normal.
+
+Untuk mengaktifkan lagi nanti:
+
+1. Buat `firebase-applet-config.json` di root repo (file lokal, di-gitignore) berisi config Firebase web, atau isi env `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_FIRESTORE_DB_ID` saat build.
+2. Paket `firebase` sudah ada di `web/package.json`; jalankan `npm install` bila belum.
+3. Terapkan aturan Firestore dari `DRAFT_firestore.rules` (lihat `security_spec.md`).
+
 ## GitHub hosting + CI/CD
 
 Workflow `.github/workflows/ci-cd.yml` berjalan tiap push/PR/tag:

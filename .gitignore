@@ -18,5 +18,7 @@ web/node_modules/
 web/dist/
 web/.env.local
 web/.env*.local
+# Konfigurasi Firebase lokal (aktifkan fitur cloud hanya bila file ini ada)
+firebase-applet-config.json
 *.bin
 .DS_Store

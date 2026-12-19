@@ -79,7 +79,7 @@ export function sanitizeHistoryCloudPayload(uid, rawEntry) {
 }
 
 export async function loadDeviceSettingsFromCloud(uid) {
-  if (!uid) return null;
+  if (!uid || !db) return null;
   const path = `users/${uid}/settings/device`;
   try {
     const snap = await getDoc(doc(db, 'users', uid, 'settings', 'device'));
@@ -90,7 +90,7 @@ export async function loadDeviceSettingsFromCloud(uid) {
 }
 
 export async function saveDeviceSettingsToCloud(uid, settings) {
-  if (!uid) return;
+  if (!uid || !db) return;
   const path = `users/${uid}/settings/device`;
   const clean = sanitizeDeviceSettingsPayload({ ownerId: uid, ...settings });
   try {
@@ -117,7 +117,7 @@ export async function saveDeviceSettingsToCloud(uid, settings) {
 }
 
 export async function loadHistoryFromCloud(uid, maxCount = 200) {
-  if (!uid) return [];
+  if (!uid || !db) return [];
   const path = `users/${uid}/history`;
   try {
     const q = query(
@@ -136,7 +136,7 @@ export async function loadHistoryFromCloud(uid, maxCount = 200) {
 }
 
 export async function upsertHistoryEntryToCloud(uid, entry) {
-  if (!uid || !entry) return;
+  if (!uid || !entry || !db) return;
   const prepared = sanitizeHistoryCloudPayload(uid, entry);
   if (!prepared) return;
   const path = `users/${uid}/history/${prepared.id}`;
@@ -159,7 +159,7 @@ export async function upsertHistoryEntryToCloud(uid, entry) {
 }
 
 export async function clearHistoryInCloud(uid) {
-  if (!uid) return;
+  if (!uid || !db) return;
   const path = `users/${uid}/history`;
   try {
     const q = query(
@@ -178,7 +178,7 @@ export async function clearHistoryInCloud(uid) {
 }
 
 export async function deleteSingleHistoryInCloud(uid, entryId) {
-  if (!uid || !entryId) return;
+  if (!uid || !entryId || !db) return;
   const safeId = safeDocId(entryId);
   const path = `users/${uid}/history/${safeId}`;
   try {

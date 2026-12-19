@@ -7,7 +7,39 @@ import {
   signOut,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
-import firebaseConfig from '../../firebase-applet-config.json';
+
+// Firebase NONAKTIF sampai konfigurasinya tersedia. Aktif otomatis bila
+// firebase-applet-config.json ada (file lokal, di-gitignore) atau env
+// VITE_FIREBASE_* diisi saat build. Tanpa konfigurasi, semua fitur cloud
+// menjadi no-op dan UI cloud disembunyikan - dashboard tetap jalan normal.
+const configModules = import.meta.glob('../../firebase-applet-config.json', {
+  eager: true,
+  import: 'default',
+});
+const jsonConfig = configModules['../../firebase-applet-config.json'] ?? {};
+const envConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+  appId: import.meta.env.VITE_FIREBASE_APP_ID,
+  firestoreDatabaseId: import.meta.env.VITE_FIREBASE_FIRESTORE_DB_ID,
+};
+const firebaseConfig = { ...envConfig, ...jsonConfig };
+
+export const isFirebaseConfigured = Boolean(firebaseConfig.apiKey && firebaseConfig.projectId);
+
+let db = null;
+let auth = null;
+let googleProvider = null;
+if (isFirebaseConfigured) {
+  const app = initializeApp(firebaseConfig);
+  db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  auth = getAuth(app);
+  googleProvider = new GoogleAuthProvider();
+}
+export { db, auth };
 
 export const OperationType = {
   CREATE: 'create',
@@ -18,22 +50,18 @@ export const OperationType = {
   WRITE: 'write',
 };
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-export const auth = getAuth(app);
-const googleProvider = new GoogleAuthProvider();
-
 export function handleFirestoreError(error, operationType, path) {
+  const user = auth?.currentUser;
   const errInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
+      userId: user?.uid,
+      email: user?.email,
+      emailVerified: user?.emailVerified,
+      isAnonymous: user?.isAnonymous,
+      tenantId: user?.tenantId,
       providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
+        user?.providerData?.map((provider) => ({
           providerId: provider.providerId,
           email: provider.email,
         })) || [],
@@ -46,6 +74,7 @@ export function handleFirestoreError(error, operationType, path) {
 }
 
 export async function testConnection() {
+  if (!db) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -56,14 +85,19 @@ export async function testConnection() {
 }
 
 export function subscribeAuth(callback) {
+  if (!auth) return () => {};
   return onAuthStateChanged(auth, callback);
 }
 
 export async function signInWithGoogle() {
+  if (!auth) {
+    throw new Error('Firebase belum dikonfigurasi (firebase-applet-config.json tidak ada).');
+  }
   return signInWithPopup(auth, googleProvider);
 }
 
 export async function signOutUser() {
+  if (!auth) return;
   return signOut(auth);
 }
 

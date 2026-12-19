@@ -225,6 +225,7 @@ export default function HistoryPage({
   deviceBootCount = null,
   cloudUser = null,
   cloudSyncing = false,
+  cloudEnabled = false,
   onCloudSignIn,
   onCloudSignOut,
   clockNowMs,
@@ -323,6 +324,7 @@ export default function HistoryPage({
           </div>
           <button
             type="button"
+            hidden={!cloudEnabled}
             className={`pill-btn small${cloudUser ? ' is-cloud-on' : ''}`}
             onClick={cloudUser ? onCloudSignOut : onCloudSignIn}
             disabled={cloudSyncing}

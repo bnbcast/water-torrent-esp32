@@ -9,6 +9,11 @@
   System font stack renders as SF Pro on Apple platforms. No webfonts, no images.
 */
 
+/* Elemen ber-atribut hidden selalu tersembunyi, walau punya class ber-display. */
+[hidden] {
+  display: none !important;
+}
+
 :root {
   --system-blue: #007aff;
   --system-green: #34c759;

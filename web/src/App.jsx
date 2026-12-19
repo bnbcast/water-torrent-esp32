@@ -16,7 +16,7 @@ import {
   saveHistoryEntries,
   upsertHistoryEntry,
 } from './lib/historyLog.js';
-import { signInWithGoogle, signOutUser, subscribeAuth } from './firebase.js';
+import { isFirebaseConfigured, signInWithGoogle, signOutUser, subscribeAuth } from './firebase.js';
 import {
   clearHistoryInCloud,
   loadDeviceSettingsFromCloud,
@@ -2250,6 +2250,7 @@ export default function App() {
           )}
           <button
             type="button"
+            hidden={!isFirebaseConfigured}
             className={`pill-btn small cloud-sync-btn${cloudUser ? ' is-cloud-on' : ''}`}
             onClick={cloudUser ? handleCloudSignOut : handleCloudSignIn}
             disabled={cloudSyncing}
@@ -2323,6 +2324,7 @@ export default function App() {
                   deviceBootCount={deviceOffline ? null : (reading?.bootCount ?? null)}
                   cloudUser={cloudUser}
                   cloudSyncing={cloudSyncing}
+                  cloudEnabled={isFirebaseConfigured}
                   onCloudSignIn={handleCloudSignIn}
                   onCloudSignOut={handleCloudSignOut}
                   clockNowMs={clockNow.getTime()}
