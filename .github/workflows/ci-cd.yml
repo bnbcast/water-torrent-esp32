@@ -141,7 +141,7 @@ jobs:
 
       - name: Install dependencies
         working-directory: web
-        run: npm ci
+        run: npm ci --workspaces=false
 
       - name: Build web
         working-directory: web
@@ -267,7 +267,7 @@ jobs:
 
       - name: Install dependencies
         working-directory: web
-        run: npm ci
+        run: npm ci --workspaces=false
 
       - name: Build web
         working-directory: web
