@@ -16,7 +16,28 @@ android {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
         }
     }
+    // Keystore debug TIDAK di-commit (lihat .gitignore): simpan hanya di
+    // web/android/keystore/debug.p12 pada mesin lokal, atau pasang di CI lewat
+    // secret ANDROID_KEYSTORE_BASE64. Bila file tidak ada, AGP memakai debug
+    // signing standar (tanda tangan bisa berubah tiap mesin/runner).
+    def localDebugKeystore = file("../keystore/debug.p12")
+    signingConfigs {
+        if (localDebugKeystore.exists()) {
+            debug {
+                storeFile localDebugKeystore
+                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: "android"
+                keyAlias System.getenv("ANDROID_KEY_ALIAS") ?: "androiddebugkey"
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD") ?: (System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: "android")
+                storeType "PKCS12"
+            }
+        }
+    }
     buildTypes {
+        debug {
+            if (localDebugKeystore.exists()) {
+                signingConfig signingConfigs.debug
+            }
+        }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
