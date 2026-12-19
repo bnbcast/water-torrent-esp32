@@ -556,6 +556,8 @@ export default function App() {
   const [capDraft, setCapDraft] = useState('');
   const [emptyCmDraft, setEmptyCmDraft] = useState('');
   const [fullCmDraft, setFullCmDraft] = useState('');
+  const [relayLowDraft, setRelayLowDraft] = useState('20');
+  const [relayHighDraft, setRelayHighDraft] = useState('90');
   const [otaProgressOpen, setOtaProgressOpen] = useState(false);
   const [otaStartedAt, setOtaStartedAt] = useState(0);
   const mqttClientRef = useRef(null);
@@ -1267,6 +1269,10 @@ export default function App() {
   useEffect(() => {
     setCapDraft(draftLitersText(effectiveCapacity));
   }, [effectiveCapacity]);
+  useEffect(() => {
+    if (reading?.relayLowPct != null) setRelayLowDraft(String(Math.round(reading.relayLowPct)));
+    if (reading?.relayHighPct != null) setRelayHighDraft(String(Math.round(reading.relayHighPct)));
+  }, [reading?.relayLowPct, reading?.relayHighPct]);
   const goDashboard = () => {
     navigate(VIEW_DASHBOARD);
     requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -1354,6 +1360,37 @@ export default function App() {
     deviceCommand(
       which === 'empty' ? 'Atur titik kosong (meteran)' : 'Atur titik penuh (meteran)',
       `cal ${which} ${v}`,
+    );
+  };
+
+  const sendRelayThresholds = () => {
+    const lo = parseFloat(relayLowDraft);
+    const hi = parseFloat(relayHighDraft);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi) || lo < 0 || hi > 100 || hi - lo < 5) {
+      setPopup({
+        tone: 'warn',
+        title: 'Ambang pompa tidak valid',
+        message:
+          'Isi batas nyala 0–95% dan batas mati 5–100% dengan selisih minimal 5% (contoh: 20% dan 90%).',
+      });
+      return;
+    }
+    if (!hasDeviceTransport()) {
+      setRelayLowDraft(String(Math.round(reading?.relayLowPct ?? 20)));
+      setRelayHighDraft(String(Math.round(reading?.relayHighPct ?? 90)));
+      setPopup({
+        tone: 'warn',
+        title: 'Perangkat belum terhubung',
+        message:
+          'Ambang pompa otomatis disimpan di ESP32 lewat USB atau MQTT. Hubungkan perangkat dulu, lalu tekan Set lagi.',
+      });
+      return;
+    }
+    const loInt = Math.round(lo);
+    const hiInt = Math.round(hi);
+    deviceCommand(
+      `Ambang pompa Auto (${loInt}%–${hiInt}%)`,
+      `relay thresholds ${loInt} ${hiInt}`,
     );
   };
 
@@ -1892,255 +1929,546 @@ export default function App() {
         {/* 3D hanya di halaman khusus #/3d dan #/ultrasonic — tidak ada panel 3D di dashboard. */}
 
         <section id="kalibrasi" className="card grouped cal-card" aria-label="Pengaturan ukuran wadah">
-          <div className="events-head">
-            <h2>Ukuran Wadah</h2>
-          </div>
-          <p className="cal-hint">
-            Pilih ukuran yang paling dekat. Data toren dari{' '}
-            <a href={TB_TANK_DATASHEET.url} target="_blank" rel="noreferrer">
-              Katalog Penguin TB Tank 2026 hlm. 12–13
-            </a>
-            ; sensor di tutup atas, angka bisa dikoreksi lewat Ukur atau meteran.
-          </p>
-          <div className="preset-row" role="group" aria-label="Preset ukuran wadah dan toren">
-            {CONTAINER_PRESETS.map((preset) => {
+          {(() => {
+            const smallPresets = CONTAINER_PRESETS.filter((p) => p.liters <= 20);
+            const homeTankPresets = CONTAINER_PRESETS.filter((p) => p.liters > 20 && p.liters <= 2250);
+            const largeTankPresets = CONTAINER_PRESETS.filter((p) => p.liters > 2250);
+            const hasLiveReading = targetInfo.measuredCm != null;
+            const sensorBottomY = 24;
+            const tankBottomY = 162;
+            const fullRatio = water.emptyCm > 0 ? clamp(water.fullCm / water.emptyCm, 0.16, 0.44) : 0.2;
+            const fullLineY = Math.round(sensorBottomY + fullRatio * (tankBottomY - sensorBottomY));
+            const liveY =
+              hasLiveReading && water.emptyCm > 0
+                ? Math.round(sensorBottomY + clamp(targetInfo.measuredCm / water.emptyCm, 0, 1.04) * (tankBottomY - sensorBottomY))
+                : null;
+            const pumpLow = reading?.relayLowPct ?? 20;
+            const pumpHigh = reading?.relayHighPct ?? 90;
+            const pumpStatusLabel = reading
+              ? `${reading.relay1 ? 'Menyala' : 'Mati'} · ${reading.relay1Mode === 'auto' ? 'Auto' : 'Manual'}`
+              : 'Belum terhubung';
+
+            const renderPresetBtn = (preset) => {
               const isSelected =
                 Math.abs(water.emptyCm - preset.emptyCm) < 0.6 &&
                 Math.abs(water.fullCm - preset.fullCm) < 0.6;
+              const meta = preset.model
+                ? `${preset.model}${preset.diameterCm && preset.heightCm ? ` · Ø${Math.round(preset.diameterCm)}×${Math.round(preset.heightCm)}` : ''}`
+                : `${fmtCmId(preset.emptyCm - preset.fullCm)} air`;
               return (
                 <button
                   key={preset.id}
                   type="button"
-                  className={`pill-btn small preset-btn${isSelected ? ' copied' : ''}`}
+                  aria-pressed={isSelected}
+                  className={`cal-preset-tile${isSelected ? ' is-selected' : ''}`}
                   title={`${preset.model ? `${preset.model} · ` : ''}${preset.label} · ${preset.note}${preset.sourceUrl ? ` · ${preset.sourceLabel}` : ''}`}
                   onClick={() => applyPreset(preset)}
                 >
-                  {preset.label}
+                  <span className="cal-preset-label">{preset.label}</span>
+                  <span className="cal-preset-meta">{meta}</span>
                 </button>
               );
-            })}
-          </div>
-          {activePreset && (
-            <p className="cal-preset-note">
-              <b>{activePreset.model ? `${activePreset.model} · ${activePreset.label}` : activePreset.label}</b>
-              {' — '}
-              {activePreset.note}
-              {activePreset.sourceUrl && (
-                <>
-                  {' · '}
-                  <a href={activePreset.sourceUrl} target="_blank" rel="noreferrer">
-                    {activePreset.sourceLabel}
-                  </a>
-                </>
-              )}
-            </p>
-          )}
+            };
 
-          <div className="cal-diagram-wrap">
-            <svg
-              className="cal-diagram"
-              viewBox="0 0 150 140"
-              role="img"
-              aria-label={`Diagram wadah: celah penuh ${water.fullCm} cm, tinggi air 100% ${water.spanCm.toFixed(1)} cm, jarak kosong sensor ke dasar ${water.emptyCm} cm, terbaca sekarang ${targetInfo.measuredCm != null ? `${targetInfo.measuredCm.toFixed(1)} cm` : 'belum ada'}`}
-            >
-              <rect x="55" y="2" width="40" height="12" rx="4" className="cd-sensor" />
-              <circle cx="65" cy="8" r="2.2" className="cd-sensor-hole" />
-              <circle cx="85" cy="8" r="2.2" className="cd-sensor-hole" />
-              <rect x="15" y="24" width="120" height="108" rx="12" className="cd-tank" />
-              <rect x="19" y="52" width="112" height="76" rx="8" className="cd-water" />
-              <line x1="15" y1="52" x2="135" y2="52" className="cd-full-line" />
-              <line x1="42" y1="16" x2="42" y2="50" className="cd-dim-full" />
-              <line x1="36" y1="16" x2="48" y2="16" className="cd-dim-full" />
-              <line x1="36" y1="50" x2="48" y2="50" className="cd-dim-full" />
-              <text x="47" y="37" className="cd-tag cd-tag-full">gap</text>
-              <line x1="118" y1="54" x2="118" y2="130" className="cd-dim-water" />
-              <line x1="112" y1="54" x2="124" y2="54" className="cd-dim-water" />
-              <line x1="112" y1="130" x2="124" y2="130" className="cd-dim-water" />
-              <text x="111" y="95" textAnchor="end" className="cd-tag cd-tag-water">air</text>
-            </svg>
-            <div className="cal-legend">
-              <div className="cal-legend-item">
-                <span className="cal-swatch gap" aria-hidden="true" />
-                <span>Celah penuh (sensor → garis)</span>
-                <b>{fmtCmId(water.fullCm)}</b>
-              </div>
-              <div className="cal-legend-item">
-                <span className="cal-swatch water" aria-hidden="true" />
-                <span>Tinggi air 100% (dasar → garis)</span>
-                <b>{fmtCmId(water.spanCm)}</b>
-              </div>
-              <div className="cal-legend-item">
-                <span className="cal-swatch empty" aria-hidden="true" />
-                <span>Jarak kosong (sensor → dasar)</span>
-                <b>{fmtCmId(water.emptyCm)}</b>
-              </div>
-              <div className="cal-legend-item cal-legend-live">
-                <span className="cal-swatch live" aria-hidden="true" />
-                <span>Terbaca sekarang</span>
-                <b>{fmtCmId(targetInfo.measuredCm)}</b>
-                <span className="cal-legend-sub">{targetInfo.title}</span>
-              </div>
-            </div>
-          </div>
+            return (
+              <>
+                <div className="cal-head">
+                  <div className="cal-head-copy">
+                    <h2>Ukuran Wadah &amp; Kalibrasi</h2>
+                    <p className="cal-hint">
+                      Atur agar persen &amp; liter akurat. Pilih preset paling dekat, lalu sesuaikan manual bila perlu.
+                    </p>
+                  </div>
+                  <span className={`cal-conn-badge${deviceOffline ? ' is-offline' : ' is-online'}`}>
+                    <span className="cal-conn-dot" aria-hidden="true" />
+                    {deviceOffline ? 'Offline · tidak bisa simpan ke alat' : 'Terhubung · tersimpan di ESP32'}
+                  </span>
+                </div>
 
-          <div className="cal-row">
-            <span className="row-label">Kosong — jarak sensor ke dasar wadah</span>
-            <span className="cal-controls">
-              <button
-                type="button"
-                className="pill-btn"
-                disabled={targetInfo.measuredCm == null}
-                onClick={() => deviceCommand('Tangkap jarak dasar kosong', 'cal empty')}
-              >
-                Ukur
-              </button>
-              <span className="cal-field">
-                <input
-                  type="number"
-                  min="4.5"
-                  max="400"
-                  step="0.1"
-                  value={emptyCmDraft}
-                  onChange={(e) => setEmptyCmDraft(e.target.value)}
-                  onFocus={(e) => e.target.select()}
-                  placeholder="cm"
-                  aria-label="Jarak sensor ke dasar saat kosong dalam sentimeter"
-                />
-                <span className="cal-unit">cm</span>
-              </span>
-              <button type="button" className="pill-btn" onClick={() => sendCalNumeric('empty')}>
-                Set
-              </button>
-            </span>
-          </div>
+                {/* Langkah 1: Preset */}
+                <div className="cal-block">
+                  <div className="cal-block-head">
+                    <span className="cal-step-num" aria-hidden="true">1</span>
+                    <div className="cal-block-title-wrap">
+                      <h3>Pilih Ukuran Wadah (Preset Cepat)</h3>
+                      <span className="cal-block-sub">
+                        Sumber data toren:{' '}
+                        <a href={TB_TANK_DATASHEET.url} target="_blank" rel="noreferrer">
+                          Katalog Penguin TB Tank 2026 hlm. 12–13
+                        </a>
+                      </span>
+                    </div>
+                  </div>
 
-          <div className="cal-row">
-            <span className="row-label">Penuh — jarak sensor ke permukaan air 100%</span>
-            <span className="cal-controls">
-              <button
-                type="button"
-                className="pill-btn"
-                disabled={targetInfo.measuredCm == null}
-                onClick={() => deviceCommand('Tangkap celah aman penuh', 'cal full')}
-              >
-                Ukur
-              </button>
-              <span className="cal-field">
-                <input
-                  type="number"
-                  min="2"
-                  max="395"
-                  step="0.1"
-                  value={fullCmDraft}
-                  onChange={(e) => setFullCmDraft(e.target.value)}
-                  onFocus={(e) => e.target.select()}
-                  placeholder="cm"
-                  aria-label="Jarak sensor ke garis penuh dalam sentimeter"
-                />
-                <span className="cal-unit">cm</span>
-              </span>
-              <button type="button" className="pill-btn" onClick={() => sendCalNumeric('full')}>
-                Set
-              </button>
-            </span>
-          </div>
+                  <div className="cal-preset-groups" role="group" aria-label="Preset ukuran wadah dan toren">
+                    <div className="cal-preset-group">
+                      <span className="cal-group-label">Wadah uji</span>
+                      <div className="preset-row">{smallPresets.map(renderPresetBtn)}</div>
+                    </div>
+                    <div className="cal-preset-group">
+                      <span className="cal-group-label">Toren rumah</span>
+                      <div className="preset-row">{homeTankPresets.map(renderPresetBtn)}</div>
+                    </div>
+                    <div className="cal-preset-group">
+                      <span className="cal-group-label">Toren besar</span>
+                      <div className="preset-row">{largeTankPresets.map(renderPresetBtn)}</div>
+                    </div>
+                  </div>
 
-          <div className="cal-row">
-            <span className="row-label">
-              Kapasitas wadah{' '}
-              <span className="row-label-sub">
-                (kosongkan = otomatis
-                {water.capacitySource && water.capacitySource !== 'otomatis'
-                  ? ` · ${water.capacitySource}`
-                  : ''}
-                )
-              </span>
-            </span>
-            <span className="cal-controls">
-              <span className="cal-field">
-                <input
-                  id="cap-input"
-                  type="number"
-                  min="0.1"
-                  step="any"
-                  value={capDraft}
-                  onChange={(e) => setCapDraft(e.target.value)}
-                  onFocus={(e) => e.target.select()}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') commitCapacity(capDraft);
-                  }}
-                  placeholder="otomatis"
-                  aria-label="Kapasitas wadah dalam liter"
-                />
-                <span className="cal-unit">L</span>
-              </span>
-              <button type="button" className="pill-btn" onClick={() => commitCapacity(capDraft)}>
-                Set
-              </button>
-            </span>
-          </div>
+                  <p className={`cal-preset-note${activePreset ? ' is-matched' : ''}`}>
+                    {activePreset ? (
+                      <>
+                        <b>Aktif: {activePreset.model ? `${activePreset.model} · ${activePreset.label}` : activePreset.label}</b>
+                        {' — '}
+                        {activePreset.note}
+                        {activePreset.sourceUrl && (
+                          <>
+                            {' · '}
+                            <a href={activePreset.sourceUrl} target="_blank" rel="noreferrer">
+                              {activePreset.sourceLabel}
+                            </a>
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      <>
+                        <b>Ukuran aktif (kustom):</b> Kosong <b>{fmtCmId(water.emptyCm)}</b> · Penuh <b>{fmtCmId(water.fullCm)}</b> · Tinggi air <b>{fmtCmId(water.spanCm)}</b>. Klik salah satu preset di atas atau ubah di langkah 2.
+                      </>
+                    )}
+                  </p>
+                </div>
 
-          <div className="cal-row">
-            <span className="row-label">Pompa isi — Relay 1 (GPIO26)</span>
-            <span className={`relay-state${reading?.relay1 ? ' is-on' : ''}`}>
-              <span className="relay-dot" aria-hidden="true" />
-              {reading ? `${reading.relay1 ? 'ON' : 'OFF'} · ${reading.relay1Mode ?? 'manual'}` : '—'}
-            </span>
-            <span className="relay-actions">
-              <button
-                type="button"
-                className={`pill-btn${reading?.relay1Mode === 'auto' ? ' is-active' : ''}`}
-                onClick={() => deviceCommand('Relay 1 AUTO', 'relay1 auto')}
-              >
-                Auto
-              </button>
-              <button
-                type="button"
-                className={`pill-btn${reading != null && reading.relay1Mode !== 'auto' && reading.relay1 === true ? ' is-active' : ''}`}
-                onClick={() => deviceCommand('Relay 1 ON', 'relay1 on')}
-              >
-                ON
-              </button>
-              <button
-                type="button"
-                className={`pill-btn${reading != null && reading.relay1Mode !== 'auto' && reading.relay1 !== true ? ' is-active' : ''}`}
-                onClick={() => deviceCommand('Relay 1 OFF', 'relay1 off')}
-              >
-                OFF
-              </button>
-            </span>
-          </div>
+                {/* Langkah 2: Diagram + Input Manual berdampingan */}
+                <div className="cal-body-grid">
+                  <div className="cal-diagram-panel">
+                    <div className="cal-panel-label">Ilustrasi Jarak Sensor</div>
+                    <svg
+                      className="cal-diagram"
+                      viewBox="0 0 264 184"
+                      role="img"
+                      aria-label={`Diagram wadah: celah penuh ${water.fullCm} cm, tinggi air 100% ${water.spanCm.toFixed(1)} cm, jarak kosong sensor ke dasar ${water.emptyCm} cm, terbaca sekarang ${hasLiveReading ? `${targetInfo.measuredCm.toFixed(1)} cm` : 'belum ada'}`}
+                    >
+                      {/* Sensor di atas */}
+                      <rect x="96" y="4" width="60" height="16" rx="5" className="cd-sensor" />
+                      <circle cx="111" cy="12" r="2.6" className="cd-sensor-hole" />
+                      <circle cx="141" cy="12" r="2.6" className="cd-sensor-hole" />
+                      <text x="126" y="34" textAnchor="middle" className="cd-tag-muted">Sensor (0 cm)</text>
 
-          <div className="cal-row cal-row-foot">
-            <span className="cap-note">
-              Terisi <b>{water.filledLiters != null ? formatVolume(water.filledLiters) : '—'}</b> ·
-              Sisa <b>{water.unfilledLiters != null ? formatVolume(water.unfilledLiters) : '—'}</b> ·
-              Auto pompa: ON ≤{reading?.relayLowPct ?? 20}% / OFF ≥{reading?.relayHighPct ?? 90}%
-            </span>
-            <span className="cal-foot-actions">
-              <button
-                type="button"
-                className="pill-btn small"
-                onClick={() => deviceCommand('Reset sesi pengisian', 'session reset')}
-              >
-                Reset sesi
-              </button>
-              <button
-                type="button"
-                className="pill-btn small"
-                onClick={() => {
-                  setLocalCapacity(0);
-                  lsSet('toren-capacity', '0');
-                  setEmptyCmDraft(draftCmText(water.emptyCm));
-                  setFullCmDraft(draftCmText(water.fullCm));
-                  setCapDraft(draftLitersText(effectiveCapacity));
-                  deviceCommand('Reset ke default toren', 'cal reset');
-                }}
-              >
-                Reset default
-              </button>
-            </span>
-          </div>
+                      {/* Dinding & air */}
+                      <rect x="70" y="38" width="112" height="128" rx="12" className="cd-tank" />
+                      <rect
+                        x="74"
+                        y={fullLineY}
+                        width="104"
+                        height={Math.max(12, tankBottomY - fullLineY)}
+                        rx="8"
+                        className="cd-water"
+                      />
+                      <line x1="70" y1={fullLineY} x2="182" y2={fullLineY} className="cd-full-line" />
+
+                      {/* Celah penuh (kiri, oranye) */}
+                      <line x1="58" y1={sensorBottomY} x2="58" y2={fullLineY} className="cd-dim-full" />
+                      <line x1="53" y1={sensorBottomY} x2="63" y2={sensorBottomY} className="cd-dim-full" />
+                      <line x1="53" y1={fullLineY} x2="63" y2={fullLineY} className="cd-dim-full" />
+                      <text x="48" y={Math.round((sensorBottomY + fullLineY) / 2) - 2} textAnchor="end" className="cd-tag cd-tag-full">Penuh</text>
+                      <text x="48" y={Math.round((sensorBottomY + fullLineY) / 2) + 9} textAnchor="end" className="cd-val cd-tag-full">{fmtCmId(water.fullCm)}</text>
+
+                      {/* Tinggi air 100% (tengah, biru) */}
+                      <text x="126" y={Math.round((fullLineY + tankBottomY) / 2) - 3} textAnchor="middle" className="cd-tag cd-tag-water">Tinggi air 100%</text>
+                      <text x="126" y={Math.round((fullLineY + tankBottomY) / 2) + 10} textAnchor="middle" className="cd-val cd-tag-water">{fmtCmId(water.spanCm)}</text>
+
+                      {/* Jarak kosong total (kanan, abu-abu) */}
+                      <line x1="194" y1={sensorBottomY} x2="194" y2={tankBottomY} className="cd-dim-empty" />
+                      <line x1="189" y1={sensorBottomY} x2="199" y2={sensorBottomY} className="cd-dim-empty" />
+                      <line x1="189" y1={tankBottomY} x2="199" y2={tankBottomY} className="cd-dim-empty" />
+                      <text x="204" y={Math.round((sensorBottomY + tankBottomY) / 2) - 2} textAnchor="start" className="cd-tag cd-tag-empty">Kosong</text>
+                      <text x="204" y={Math.round((sensorBottomY + tankBottomY) / 2) + 9} textAnchor="start" className="cd-val cd-tag-empty">{fmtCmId(water.emptyCm)}</text>
+
+                      {/* Dasar wadah */}
+                      <text x="126" y="179" textAnchor="middle" className="cd-tag-muted">Dasar wadah (0%)</text>
+
+                      {/* Marker bacaan sensor live */}
+                      {liveY != null && (
+                        <g className="cd-live-marker">
+                          <line x1="70" y1={liveY} x2="182" y2={liveY} className="cd-live-line" />
+                          <circle cx="70" cy={liveY} r="3.5" className="cd-live-dot" />
+                          <circle cx="182" cy={liveY} r="3.5" className="cd-live-dot" />
+                        </g>
+                      )}
+                    </svg>
+
+                    <div className="cal-legend">
+                      <div className="cal-legend-item">
+                        <span className="cal-swatch gap" aria-hidden="true" />
+                        <span>Celah penuh</span>
+                        <b>{fmtCmId(water.fullCm)}</b>
+                      </div>
+                      <div className="cal-legend-item">
+                        <span className="cal-swatch water" aria-hidden="true" />
+                        <span>Tinggi air</span>
+                        <b>{fmtCmId(water.spanCm)}</b>
+                      </div>
+                      <div className="cal-legend-item">
+                        <span className="cal-swatch empty" aria-hidden="true" />
+                        <span>Jarak kosong</span>
+                        <b>{fmtCmId(water.emptyCm)}</b>
+                      </div>
+                      <div className="cal-legend-item cal-legend-live">
+                        <span className="cal-swatch live" aria-hidden="true" />
+                        <span>Terbaca live</span>
+                        <b>{fmtCmId(targetInfo.measuredCm)}</b>
+                        <span className="cal-legend-sub">{targetInfo.title}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="cal-steps-panel">
+                    <div className="cal-block-head">
+                      <span className="cal-step-num" aria-hidden="true">2</span>
+                      <div className="cal-block-title-wrap">
+                        <h3>Sesuaikan Manual (Opsional)</h3>
+                        <span className="cal-block-sub">
+                          Ukur dengan meteran lalu tekan <b>Set</b>, atau tekan <b>Ukur</b> untuk memakai bacaan sensor saat ini.
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="cal-field-list">
+                      <div className="cal-row">
+                        <div className="cal-row-info">
+                          <span className="row-label">Jarak penuh (100%)</span>
+                          <span className="row-label-sub">Celah aman dari sensor ke air penuh (2–395 cm)</span>
+                        </div>
+                        <span className="cal-controls">
+                          <button
+                            type="button"
+                            className="pill-btn small"
+                            disabled={!hasLiveReading}
+                            title={
+                              hasLiveReading
+                                ? 'Simpan jarak sensor yang sedang terbaca sebagai titik penuh'
+                                : 'Perlu bacaan sensor aktif via USB atau MQTT'
+                            }
+                            onClick={() => deviceCommand('Tangkap celah aman penuh', 'cal full')}
+                          >
+                            Ukur
+                          </button>
+                          <span className="cal-field">
+                            <input
+                              type="number"
+                              min="2"
+                              max="395"
+                              step="0.1"
+                              value={fullCmDraft}
+                              onChange={(e) => setFullCmDraft(e.target.value)}
+                              onFocus={(e) => e.target.select()}
+                              placeholder="cm"
+                              aria-label="Jarak sensor ke garis penuh dalam sentimeter"
+                            />
+                            <span className="cal-unit">cm</span>
+                          </span>
+                          <button type="button" className="pill-btn small cal-set-btn" onClick={() => sendCalNumeric('full')}>
+                            Set
+                          </button>
+                        </span>
+                      </div>
+
+                      <div className="cal-row">
+                        <div className="cal-row-info">
+                          <span className="row-label">Jarak kosong</span>
+                          <span className="row-label-sub">Dari sensor ke dasar wadah (4,5–400 cm)</span>
+                        </div>
+                        <span className="cal-controls">
+                          <button
+                            type="button"
+                            className="pill-btn small"
+                            disabled={!hasLiveReading}
+                            title={
+                              hasLiveReading
+                                ? 'Simpan jarak sensor yang sedang terbaca sebagai titik kosong'
+                                : 'Perlu bacaan sensor aktif via USB atau MQTT'
+                            }
+                            onClick={() => deviceCommand('Tangkap jarak dasar kosong', 'cal empty')}
+                          >
+                            Ukur
+                          </button>
+                          <span className="cal-field">
+                            <input
+                              type="number"
+                              min="4.5"
+                              max="400"
+                              step="0.1"
+                              value={emptyCmDraft}
+                              onChange={(e) => setEmptyCmDraft(e.target.value)}
+                              onFocus={(e) => e.target.select()}
+                              placeholder="cm"
+                              aria-label="Jarak sensor ke dasar saat kosong dalam sentimeter"
+                            />
+                            <span className="cal-unit">cm</span>
+                          </span>
+                          <button type="button" className="pill-btn small cal-set-btn" onClick={() => sendCalNumeric('empty')}>
+                            Set
+                          </button>
+                        </span>
+                      </div>
+
+                      <div className="cal-row">
+                        <div className="cal-row-info">
+                          <span className="row-label">
+                            Kapasitas wadah
+                            <span className="cal-source-tag">
+                              {water.capacitySource && water.capacitySource !== 'otomatis'
+                                ? water.capacitySource
+                                : 'otomatis'}
+                            </span>
+                          </span>
+                          <span className="row-label-sub">
+                            Kosongkan untuk estimasi otomatis dari tinggi &amp; diameter.
+                          </span>
+                        </div>
+                        <span className="cal-controls">
+                          <span className="cal-field">
+                            <input
+                              id="cap-input"
+                              type="number"
+                              min="0.1"
+                              step="any"
+                              value={capDraft}
+                              onChange={(e) => setCapDraft(e.target.value)}
+                              onFocus={(e) => e.target.select()}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') commitCapacity(capDraft);
+                              }}
+                              placeholder="otomatis"
+                              aria-label="Kapasitas wadah dalam liter"
+                            />
+                            <span className="cal-unit">L</span>
+                          </span>
+                          <button type="button" className="pill-btn small cal-set-btn" onClick={() => commitCapacity(capDraft)}>
+                            Set
+                          </button>
+                        </span>
+                      </div>
+                    </div>
+
+                    {!hasLiveReading && (
+                      <p className="cal-inline-note">
+                        Tombol <b>Ukur</b> aktif otomatis saat sensor terhubung lewat USB atau MQTT. Kapasitas tetap bisa disimpan lokal di browser.
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Langkah 3: Kontrol Pompa terpisah agar tidak tercampur dengan ukuran wadah */}
+                <div className="cal-block cal-pump-block">
+                  <div className="cal-pump-row">
+                    <div className="cal-pump-info">
+                      <span className="cal-step-num" aria-hidden="true">3</span>
+                      <div className="cal-block-title-wrap">
+                        <div className="cal-pump-title-line">
+                          <h3>Pompa Isi</h3>
+                          <span className="cal-hw-tag">Relay 1 · GPIO26</span>
+                          <span className={`relay-state${reading?.relay1 ? ' is-on' : ''}`}>
+                            <span className="relay-dot" aria-hidden="true" />
+                            {pumpStatusLabel}
+                          </span>
+                        </div>
+                        <span className="cal-block-sub">
+                          Mode <b>Auto</b> menyalakan pompa saat air ≤ <b>{pumpLow}%</b> dan mematikan saat ≥ <b>{pumpHigh}%</b>.
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="relay-actions" role="group" aria-label="Mode pompa isi">
+                      <button
+                        type="button"
+                        className={`pill-btn small${reading?.relay1Mode === 'auto' ? ' is-active' : ''}`}
+                        onClick={() => deviceCommand('Relay 1 AUTO', 'relay1 auto')}
+                      >
+                        Auto
+                      </button>
+                      <button
+                        type="button"
+                        className={`pill-btn small${reading != null && reading.relay1Mode !== 'auto' && reading.relay1 === true ? ' is-active' : ''}`}
+                        onClick={() => deviceCommand('Relay 1 ON', 'relay1 on')}
+                      >
+                        ON
+                      </button>
+                      <button
+                        type="button"
+                        className={`pill-btn small${reading != null && reading.relay1Mode !== 'auto' && reading.relay1 !== true ? ' is-active' : ''}`}
+                        onClick={() => deviceCommand('Relay 1 OFF', 'relay1 off')}
+                      >
+                        OFF
+                      </button>
+                    </div>
+                  </div>
+
+                  {(() => {
+                    const loParsed = parseFloat(relayLowDraft);
+                    const hiParsed = parseFloat(relayHighDraft);
+                    const thresholdValid =
+                      Number.isFinite(loParsed) &&
+                      Number.isFinite(hiParsed) &&
+                      loParsed >= 0 &&
+                      hiParsed <= 100 &&
+                      hiParsed - loParsed >= 5;
+                    const barLo = Number.isFinite(loParsed) ? clamp(loParsed, 0, 100) : pumpLow;
+                    const barHi = Number.isFinite(hiParsed) ? clamp(hiParsed, 0, 100) : pumpHigh;
+                    const pumpPresets = [
+                      [15, 85],
+                      [20, 90],
+                      [30, 95],
+                      [40, 80],
+                    ];
+                    return (
+                      <div className="cal-pump-thresholds">
+                        <div className="cal-pump-thresh-top">
+                          <span className="cal-pump-thresh-title">Atur batas mode Auto (%)</span>
+                          <div className="cal-pump-presets" role="group" aria-label="Preset ambang pompa otomatis">
+                            {pumpPresets.map(([pLo, pHi]) => {
+                              const active =
+                                Math.round(loParsed) === pLo && Math.round(hiParsed) === pHi;
+                              return (
+                                <button
+                                  key={`${pLo}-${pHi}`}
+                                  type="button"
+                                  className={`cal-pump-chip${active ? ' is-active' : ''}`}
+                                  onClick={() => {
+                                    setRelayLowDraft(String(pLo));
+                                    setRelayHighDraft(String(pHi));
+                                  }}
+                                >
+                                  {pLo}%–{pHi}%
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div
+                          className="cal-thresh-bar"
+                          aria-hidden="true"
+                        >
+                          <div className="cal-thresh-seg is-fill" style={{ width: `${Math.min(barLo, barHi)}%` }} />
+                          <div
+                            className="cal-thresh-seg is-hold"
+                            style={{
+                              left: `${Math.min(barLo, barHi)}%`,
+                              width: `${Math.max(0, barHi - barLo)}%`,
+                            }}
+                          />
+                          <div
+                            className="cal-thresh-seg is-stop"
+                            style={{
+                              left: `${Math.max(barLo, barHi)}%`,
+                              width: `${Math.max(0, 100 - Math.max(barLo, barHi))}%`,
+                            }}
+                          />
+                        </div>
+
+                        <div className="cal-pump-thresh-controls">
+                          <label className="cal-thresh-field">
+                            <span className="cal-thresh-label">
+                              <span className="cal-thresh-dot is-fill" aria-hidden="true" />
+                              Nyala saat ≤
+                            </span>
+                            <span className="cal-field">
+                              <input
+                                type="number"
+                                min="0"
+                                max="95"
+                                step="1"
+                                value={relayLowDraft}
+                                onChange={(e) => setRelayLowDraft(e.target.value)}
+                                onFocus={(e) => e.target.select()}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') sendRelayThresholds();
+                                }}
+                                aria-label="Batas bawah pompa menyala otomatis dalam persen"
+                              />
+                              <span className="cal-unit">%</span>
+                            </span>
+                          </label>
+
+                          <label className="cal-thresh-field">
+                            <span className="cal-thresh-label">
+                              <span className="cal-thresh-dot is-stop" aria-hidden="true" />
+                              Mati saat ≥
+                            </span>
+                            <span className="cal-field">
+                              <input
+                                type="number"
+                                min="5"
+                                max="100"
+                                step="1"
+                                value={relayHighDraft}
+                                onChange={(e) => setRelayHighDraft(e.target.value)}
+                                onFocus={(e) => e.target.select()}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') sendRelayThresholds();
+                                }}
+                                aria-label="Batas atas pompa mati otomatis dalam persen"
+                              />
+                              <span className="cal-unit">%</span>
+                            </span>
+                          </label>
+
+                          <button
+                            type="button"
+                            className="pill-btn small cal-set-btn"
+                            onClick={sendRelayThresholds}
+                          >
+                            Set
+                          </button>
+                        </div>
+
+                        <p className={`cal-pump-thresh-note${thresholdValid ? '' : ' is-error'}`}>
+                          {thresholdValid
+                            ? `Aktif di alat: ≤ ${pumpLow}% nyala / ≥ ${pumpHigh}% mati. Klik Set untuk menyimpan ambang ${Math.round(loParsed)}%–${Math.round(hiParsed)}% ke ESP32.`
+                            : 'Batas nyala harus 0–95%, batas mati 5–100%, dengan selisih minimal 5%.'}
+                        </p>
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {/* Ringkasan & Reset */}
+                <div className="cal-row cal-row-foot">
+                  <div className="cal-foot-summary">
+                    <span>Terisi <b>{water.filledLiters != null ? formatVolume(water.filledLiters) : '—'}</b></span>
+                    <span className="cal-foot-sep" aria-hidden="true">·</span>
+                    <span>Sisa ruang <b>{water.unfilledLiters != null ? formatVolume(water.unfilledLiters) : '—'}</b></span>
+                  </div>
+                  <span className="cal-foot-actions">
+                    <button
+                      type="button"
+                      className="pill-btn small"
+                      title="Hapus hitungan sesi pengisian aktif di ESP32"
+                      onClick={() => deviceCommand('Reset sesi pengisian', 'session reset')}
+                    >
+                      Reset sesi
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-btn small"
+                      title="Kembalikan jarak kosong, penuh, dan kapasitas ke nilai bawaan"
+                      onClick={() => {
+                        setLocalCapacity(0);
+                        lsSet('toren-capacity', '0');
+                        setEmptyCmDraft(draftCmText(water.emptyCm));
+                        setFullCmDraft(draftCmText(water.fullCm));
+                        setCapDraft(draftLitersText(effectiveCapacity));
+                        deviceCommand('Reset ke default toren', 'cal reset');
+                      }}
+                    >
+                      Reset default
+                    </button>
+                  </span>
+                </div>
+              </>
+            );
+          })()}
         </section>
 
         <section id="riwayat" className="card chart-card" aria-label="Riwayat level">

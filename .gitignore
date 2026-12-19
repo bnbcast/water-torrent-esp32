@@ -4,9 +4,10 @@
 # Android local signing / SDK paths (never commit)
 *.keystore
 keystore.properties
-*.jks
 *.p12
 web/android/keystore/
+*.jks
+web/android/local.properties
 node_modules/
 local.properties
 *.jks

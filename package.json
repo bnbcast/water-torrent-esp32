@@ -1,0 +1,16 @@
+{
+  "name": "water-torrent-esp32",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": [
+    "web"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=toren-level-web",
+    "build": "npm run build --workspace=toren-level-web",
+    "preview": "npm run preview --workspace=toren-level-web",
+    "test": "npm run test --workspace=toren-level-web",
+    "lint": "npm run test --workspace=toren-level-web && npm run build --workspace=toren-level-web"
+  }
+}
