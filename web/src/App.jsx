@@ -377,7 +377,6 @@ const Icons = {
 
 function TankGauge({
   levelPercent,
-  tone = 'blue',
   lowPct = 20,
   highPct = 90,
   measuredCm = null,
@@ -405,14 +404,8 @@ function TankGauge({
     lowLabelY = Math.min(bottomY - 4, highLabelY + 16);
   }
 
-  const gradColors =
-    tone === 'green'
-      ? ['#52d87f', '#22b14c']
-      : tone === 'orange'
-        ? ['#ffb84d', '#f07b00']
-        : tone === 'red'
-          ? ['#ff7a70', '#e02d24']
-          : ['#64B5FF', '#007AFF'];
+  // Air selalu biru; warna status (merah/oranye) tetap dipakai di badge status.
+  const gradColors = ['#64B5FF', '#007AFF'];
 
   const beamEndY = hasLevel ? surfaceY : bottomY - 6;
   const beamRoom = beamEndY - 42;
@@ -2756,7 +2749,6 @@ export default function App() {
                   <div className="tank-stage">
                     <TankGauge
                       levelPercent={gaugeLevel}
-                      tone={displayStatus.tone}
                       lowPct={pumpLow}
                       highPct={pumpHigh}
                       measuredCm={targetInfo.measuredCm}
