@@ -1,0 +1,168 @@
+{
+  "entities": {
+    "DeviceSettings": {
+      "title": "DeviceSettings",
+      "description": "User-saved calibration preferences synchronized across devices: custom tank diameter, reference air temperature, capacity override, and active preset ID.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "customDiameterCm": {
+          "type": "number",
+          "description": "Manual tank diameter override in centimeters (4 to 400 cm), or null to use preset/auto estimate."
+        },
+        "refTempC": {
+          "type": "number",
+          "description": "Reference air temperature in Celsius for HC-SR04 speed-of-sound compensation (0 to 60 C)."
+        },
+        "localCapacityLiters": {
+          "type": "number",
+          "description": "Optional local tank capacity override in liters (0 to 100000)."
+        },
+        "selectedPresetId": {
+          "type": "string",
+          "description": "Active container preset ID or empty string for custom.",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["ownerId", "refTempC", "createdAt", "updatedAt"]
+    },
+    "HistoryEntry": {
+      "title": "HistoryEntry",
+      "description": "Operational event record for fill/drain sessions, online/offline intervals, ESP32 restarts, pump cycles, and alerts.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "description": "Event type.",
+          "enum": ["fill", "drain", "online", "offline", "restart", "pump", "alert"],
+          "maxLength": 16
+        },
+        "startMs": {
+          "type": "number",
+          "description": "Epoch start timestamp in milliseconds."
+        },
+        "endMs": {
+          "type": "number",
+          "description": "Optional epoch end timestamp in milliseconds."
+        },
+        "durationSec": {
+          "type": "number",
+          "description": "Event duration in seconds."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the event/session is still ongoing."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Human-readable cause or status note.",
+          "maxLength": 200
+        },
+        "source": {
+          "type": "string",
+          "description": "Connection source (USB or MQTT/WiFi).",
+          "maxLength": 40
+        },
+        "mode": {
+          "type": "string",
+          "description": "Pump mode (auto or manual).",
+          "maxLength": 20
+        },
+        "alertKind": {
+          "type": "string",
+          "description": "Alert identifier.",
+          "maxLength": 40
+        },
+        "message": {
+          "type": "string",
+          "description": "Alert message.",
+          "maxLength": 200
+        },
+        "deltaLiters": {
+          "type": "number",
+          "description": "Water volume change in liters."
+        },
+        "rateLMin": {
+          "type": "number",
+          "description": "Flow rate in liters per minute."
+        },
+        "startPct": {
+          "type": "number",
+          "description": "Starting water percentage (0-100)."
+        },
+        "endPct": {
+          "type": "number",
+          "description": "Ending water percentage (0-100)."
+        },
+        "levelPct": {
+          "type": "number",
+          "description": "Snapshot water percentage (0-100)."
+        },
+        "bootCount": {
+          "type": "number",
+          "description": "Device boot counter."
+        },
+        "prevUptimeMs": {
+          "type": "number",
+          "description": "Previous device uptime in milliseconds before restart."
+        },
+        "endUptimeMs": {
+          "type": "number",
+          "description": "Device uptime in milliseconds when session ended."
+        },
+        "rssi": {
+          "type": "number",
+          "description": "WiFi RSSI in dBm (-120 to 0)."
+        },
+        "failRatePct": {
+          "type": "number",
+          "description": "Ultrasonic sample failure rate percentage (0 to 100)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["ownerId", "type", "startMs", "durationSec", "active", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/DeviceSettings" },
+      "description": "Per-user tank calibration preferences (custom diameter, reference temperature, capacity override, preset)."
+    },
+    "/users/{userId}/history/{entryId}": {
+      "schema": { "$ref": "#/entities/HistoryEntry" },
+      "description": "Per-user operational history records synced from the live water tank monitor."
+    }
+  }
+}

@@ -1,14 +1,30 @@
 import { Component, Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import mqtt from 'mqtt';
 import { useHashView } from './hooks/useHashView.js';
-import { VIEW_DASHBOARD, VIEW_LOG, VIEW_TANK3D, VIEW_ULTRASONIC, isPageView } from './lib/viewRouter.js';
+import { VIEW_DASHBOARD, VIEW_HISTORY, VIEW_LOG, VIEW_TANK3D, VIEW_ULTRASONIC, isPageView } from './lib/viewRouter.js';
 import NoWebGLCard from './components/NoWebGLCard.jsx';
 import {
   CONTAINER_PRESETS,
   TB_TANK_DATASHEET,
+  computeSizeErrorProfile,
   computeWaterBreakdown,
   formatDurationId,
 } from './lib/waterMath.js';
+import {
+  closeActiveEntries,
+  loadHistoryEntries,
+  saveHistoryEntries,
+  upsertHistoryEntry,
+} from './lib/historyLog.js';
+import { signInWithGoogle, signOutUser, subscribeAuth } from './firebase.js';
+import {
+  clearHistoryInCloud,
+  loadDeviceSettingsFromCloud,
+  loadHistoryFromCloud,
+  mergeHistoryLists,
+  saveDeviceSettingsToCloud,
+  upsertHistoryEntryToCloud,
+} from './lib/cloudSync.js';
 // LogPanel kini hanya dipakai halaman khusus #/log.
 
 // Dev (Vite dev server / localhost): data REAL bila VITE_MQTT_WS_URL diisi
@@ -138,6 +154,9 @@ function parsePayload(text) {
       uptimeMs: num(data.uptimeMs),
       epochSec: num(data.epochSec),
       ntpSynced: data.ntpSynced === true,
+      validSamples: num(data.validSamples),
+      totalSamples: num(data.totalSamples),
+      rssi: num(data.rssi),
       device: typeof data.device === 'string' ? data.device : 'esp32-toren-01',
     };
   } catch {
@@ -181,6 +200,9 @@ function parsePayload(text) {
           uptimeMs: null,
           epochSec: null,
           ntpSynced: false,
+          validSamples: null,
+          totalSamples: null,
+          rssi: null,
           device: 'esp32-toren-01',
         };
   }
@@ -332,50 +354,176 @@ const Icons = {
       <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
     </Icon>
   ),
+  history: (
+    <Icon size={16}>
+      <circle cx="12" cy="12" r="8.5" />
+      <path d="M12 7.5V12l3 2" />
+    </Icon>
+  ),
+  cloud: (
+    <Icon size={15}>
+      <path d="M7.5 18h9.2a3.8 3.8 0 0 0 .4-7.58A5.5 5.5 0 0 0 6.6 9.3 4.1 4.1 0 0 0 7.5 18z" />
+    </Icon>
+  ),
+  wifi: (
+    <Icon>
+      <path d="M3.5 9.5a12.5 12.5 0 0 1 17 0" />
+      <path d="M6.8 13a8 8 0 0 1 10.4 0" />
+      <path d="M10.1 16.4a3.2 3.2 0 0 1 3.8 0" />
+      <circle cx="12" cy="19" r="0.9" fill="currentColor" stroke="none" />
+    </Icon>
+  ),
 };
 
-function TankGauge({ levelPercent }) {
-  const pct = levelPercent == null ? 0 : clamp(levelPercent, 0, 100);
-  const top = 255 - (pct / 100) * 205; // inner tank: y 50..255
+function TankGauge({
+  levelPercent,
+  tone = 'blue',
+  lowPct = 20,
+  highPct = 90,
+  measuredCm = null,
+  emptyCm = null,
+  stale = false,
+}) {
+  const hasLevel = levelPercent != null && Number.isFinite(levelPercent);
+  const pct = hasLevel ? clamp(levelPercent, 0, 100) : 0;
+  const topY = 44; // 100%
+  const bottomY = 188; // 0%
+  const innerH = bottomY - topY; // 144
+  const surfaceY = bottomY - (pct / 100) * innerH;
+
+  const safeLow = clamp(Number.isFinite(lowPct) ? lowPct : 20, 0, 95);
+  const safeHigh = clamp(Number.isFinite(highPct) ? highPct : 90, 5, 100);
+  const lowY = bottomY - (safeLow / 100) * innerH;
+  const highY = bottomY - (safeHigh / 100) * innerH;
+
+  // Prevent ON/OFF labels from colliding when thresholds are close together.
+  let highLabelY = highY;
+  let lowLabelY = lowY;
+  if (lowLabelY - highLabelY < 16) {
+    const mid = (highLabelY + lowLabelY) / 2;
+    highLabelY = Math.max(topY + 4, mid - 8);
+    lowLabelY = Math.min(bottomY - 4, highLabelY + 16);
+  }
+
+  const gradColors =
+    tone === 'green'
+      ? ['#52d87f', '#22b14c']
+      : tone === 'orange'
+        ? ['#ffb84d', '#f07b00']
+        : tone === 'red'
+          ? ['#ff7a70', '#e02d24']
+          : ['#64B5FF', '#007AFF'];
+
+  const beamEndY = hasLevel ? surfaceY : bottomY - 6;
+  const beamRoom = beamEndY - 42;
+  const ariaText = hasLevel
+    ? `Visual tangki: level air ${pct.toFixed(0)} persen, batas pompa nyala ${Math.round(safeLow)} persen, mati ${Math.round(safeHigh)} persen`
+    : `Visual tangki: menunggu data sensor, batas pompa nyala ${Math.round(safeLow)} persen, mati ${Math.round(safeHigh)} persen`;
+
   return (
-    <svg className="tank-svg" viewBox="0 0 200 280" role="img" aria-label={`Level air ${pct.toFixed(0)} persen`}>
+    <svg className={`tank-svg${stale ? ' is-stale' : ''}`} viewBox="0 0 264 216" role="img" aria-label={ariaText}>
       <defs>
         <clipPath id="tankClip">
-          <rect x="42" y="38" width="116" height="222" rx="14" />
+          <rect x="60" y="38" width="120" height="154" rx="10" />
         </clipPath>
         <linearGradient id="waterGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#64B5FF" />
-          <stop offset="100%" stopColor="#007AFF" />
+          <stop offset="0%" stopColor={gradColors[0]} />
+          <stop offset="100%" stopColor={gradColors[1]} />
         </linearGradient>
       </defs>
 
-      {/* lid + sensor mounted under it, facing down at the surface */}
-      <path d="M66 36 L82 16 H118 L134 36 Z" className="tank-lid" />
-      <rect x="89" y="30" width="22" height="14" rx="4" className="tank-sensor" />
-      <line x1="100" y1="44" x2="100" y2={top} className="tank-beam" strokeDasharray="3 4" />
+      {/* Lid + HC-SR04 sensor */}
+      <path d="M82 34 L96 15 H144 L158 34 Z" className="tank-lid" />
+      <rect x="103" y="28" width="34" height="13" rx="4" className="tank-sensor" />
+      <circle cx="113" cy="34.5" r="2.3" className="tank-sensor-eye" />
+      <circle cx="127" cy="34.5" r="2.3" className="tank-sensor-eye" />
+      <text x="163" y="27" textAnchor="start" className="tank-annot-muted">Sensor</text>
 
-      <rect x="38" y="34" width="124" height="230" rx="16" className="tank-shell" />
+      {/* Ultrasonic beam */}
+      <line
+        x1="120"
+        y1="41"
+        x2="120"
+        y2={Math.max(41, beamEndY)}
+        className={`tank-beam${hasLevel ? '' : ' is-idle'}`}
+        strokeDasharray="3 3.5"
+      />
+
+      {/* Shell */}
+      <rect x="56" y="34" width="128" height="162" rx="14" className="tank-shell" />
+
+      {/* Water interior */}
       <g clipPath="url(#tankClip)">
-        <g className="tank-water-group" style={{ transform: `translateY(${top - 50}px)` }}>
-          <rect x="42" y="50" width="116" height="215" fill="url(#waterGrad)" className="tank-water" />
-          <path
-            className="tank-wave"
-            d="M36 52 Q58 45 80 52 T124 52 T168 52 L168 60 L36 60 Z"
-          />
-          <ellipse cx="100" cy="50" rx="58" ry="5" className="tank-surface" />
-        </g>
-        <rect x="52" y="46" width="13" height="204" rx="6.5" className="tank-highlight" />
+        {hasLevel && (
+          <g className="tank-water-group" style={{ transform: `translateY(${surfaceY - topY}px)` }}>
+            <rect x="60" y={topY} width="120" height={innerH + 22} fill="url(#waterGrad)" className="tank-water" />
+            <path
+              className="tank-wave"
+              d={`M54 ${topY + 2} Q76 ${topY - 4} 98 ${topY + 2} T142 ${topY + 2} T186 ${topY + 2} L186 ${topY + 10} L54 ${topY + 10} Z`}
+            />
+            <ellipse cx="120" cy={topY} rx="60" ry="4" className="tank-surface" />
+          </g>
+        )}
+        <rect x="67" y="44" width="10" height="142" rx="5" className="tank-highlight" />
       </g>
 
-      {[0, 25, 50, 75, 100].map((v) => {
-        const y = 255 - (v / 100) * 205;
+      {/* Pump auto thresholds inside tank */}
+      <line x1="60" y1={highY} x2="184" y2={highY} className="tank-thresh-line is-high" strokeDasharray="4 3" />
+      <line x1="60" y1={lowY} x2="184" y2={lowY} className="tank-thresh-line is-low" strokeDasharray="4 3" />
+
+      {/* Live gap label next to beam if sensor distance is known and fits above surface */}
+      {measuredCm != null && beamRoom >= 28 && (
+        <g>
+          <rect x="126" y={Math.round(41 + beamRoom / 2) - 8} width="50" height="16" rx="5" className="tank-beam-pill" />
+          <text x="151" y={Math.round(41 + beamRoom / 2) + 3.5} textAnchor="middle" className="tank-beam-text">
+            {fmtCmId(measuredCm)}
+          </text>
+        </g>
+      )}
+
+      {/* Center reading pill */}
+      {hasLevel ? (
+        <g>
+          <rect x="90" y="102" width="60" height="28" rx="10" className="tank-center-pill" />
+          <text x="120" y="121" textAnchor="middle" className="tank-center-pct">
+            {pct.toFixed(0)}%
+          </text>
+        </g>
+      ) : (
+        <g>
+          <rect x="76" y="99" width="88" height="34" rx="10" className="tank-center-pill is-idle" />
+          <text x="120" y="114" textAnchor="middle" className="tank-center-pct is-idle">—%</text>
+          <text x="120" y="127" textAnchor="middle" className="tank-center-sub">Menunggu data</text>
+        </g>
+      )}
+
+      {/* Left scale ticks */}
+      {[0, 50, 100].map((v) => {
+        const y = bottomY - (v / 100) * innerH;
         return (
           <g key={v} className="tank-tick">
-            <line x1="162" y1={y} x2="170" y2={y} />
-            <text x="174" y={y + 4}>{v}</text>
+            <line x1="51" y1={y} x2="56" y2={y} />
+            <text x="48" y={y + 3.5} textAnchor="end">{v}%</text>
           </g>
         );
       })}
+
+      {/* Right pump threshold tags */}
+      <g className="tank-thresh-tag is-high">
+        <line x1="184" y1={highY} x2="189" y2={highLabelY} />
+        <circle cx="192" cy={highLabelY} r="2.5" />
+        <text x="198" y={highLabelY + 3.5}>OFF {Math.round(safeHigh)}%</text>
+      </g>
+      <g className="tank-thresh-tag is-low">
+        <line x1="184" y1={lowY} x2="189" y2={lowLabelY} />
+        <circle cx="192" cy={lowLabelY} r="2.5" />
+        <text x="198" y={lowLabelY + 3.5}>ON {Math.round(safeLow)}%</text>
+      </g>
+
+      {/* Bottom base reference */}
+      <text x="120" y="210" textAnchor="middle" className="tank-annot-muted">
+        {emptyCm != null ? `Dasar · ${fmtCmId(emptyCm)}` : 'Dasar wadah'}
+      </text>
     </svg>
   );
 }
@@ -500,6 +648,7 @@ const WEBGL2_OK = (() => {
 const Tank3DPage = lazy(() => import('./pages/Tank3DPage.jsx'));
 const UltrasonicTestPage = lazy(() => import('./pages/UltrasonicTestPage.jsx'));
 const LogPage = lazy(() => import('./pages/LogPage.jsx'));
+const HistoryPage = lazy(() => import('./pages/HistoryPage.jsx'));
 
 // Boundary khusus panel 3D: kegagalan muat chunk three / throw saat init
 // tidak boleh menumbangkan dashboard (MQTT, gauge, log tetap jalan).
@@ -521,6 +670,21 @@ export default function App() {
   const [reading, setReading] = useState(null);
   const [receivedAt, setReceivedAt] = useState(null);
   const [history, setHistory] = useState([]);
+  const [historyEntries, setHistoryEntries] = useState(() =>
+    loadHistoryEntries(typeof localStorage !== 'undefined' ? localStorage : null),
+  );
+  const histTrackRef = useRef({
+    wasOffline: null,
+    onlineId: null,
+    offlineId: null,
+    flowState: 'stabil',
+    flowId: null,
+    pumpOn: false,
+    pumpId: null,
+    lastAlert: 'normal',
+    lastBootCount: null,
+    lastUptimeMs: null,
+  });
   const [connection, setConnection] = useState(MQTT_WS_URL ? 'connecting' : 'offline');
   const [range, setRange] = useState('live');
   const [logs, setLogs] = useState([]);
@@ -540,6 +704,21 @@ export default function App() {
     const v = Number(lsGet('toren-capacity') || 0);
     return Number.isFinite(v) && v > 0 ? v : 0;
   });
+  const [customDiameterCm, setCustomDiameterCm] = useState(() => {
+    const v = Number(lsGet('toren-diameter') || 0);
+    return Number.isFinite(v) && v >= 4 && v <= 400 ? Math.round(v * 10) / 10 : null;
+  });
+  const [refTempSetting, setRefTempSetting] = useState(() => {
+    const raw = lsGet('toren-ref-temp');
+    if (raw == null || raw === '') return 28;
+    const v = Number(raw);
+    return Number.isFinite(v) && v >= 0 && v <= 60 ? Math.round(v * 10) / 10 : 28;
+  });
+  const [cloudUser, setCloudUser] = useState(null);
+  const [cloudSyncing, setCloudSyncing] = useState(false);
+  const cloudUserRef = useRef(null);
+  cloudUserRef.current = cloudUser;
+  const lastCloudSyncRef = useRef(new Map());
   const [themeMode, setThemeMode] = useState(
     () => lsGet('toren-theme') || 'system',
   );
@@ -554,6 +733,8 @@ export default function App() {
   const [latestRelease, setLatestRelease] = useState(null);
   const [popup, setPopup] = useState(null);  // {tone:'info'|'warn', title, message}
   const [capDraft, setCapDraft] = useState('');
+  const [diameterDraft, setDiameterDraft] = useState('');
+  const [refTempDraft, setRefTempDraft] = useState('28');
   const [emptyCmDraft, setEmptyCmDraft] = useState('');
   const [fullCmDraft, setFullCmDraft] = useState('');
   const [relayLowDraft, setRelayLowDraft] = useState('20');
@@ -1223,6 +1404,391 @@ export default function App() {
       Math.abs(water.fullCm - preset.fullCm) < 0.6,
   );
   const targetInfo = water.target;
+
+  // Persist operational history (pengisian, pemakaian, waktu mati, pompa, restart, peringatan).
+  useEffect(() => {
+    saveHistoryEntries(typeof localStorage !== 'undefined' ? localStorage : null, historyEntries);
+  }, [historyEntries]);
+
+  const effectiveRefTemp = reading?.tempC != null ? reading.tempC : refTempSetting;
+  const sampleFailInfo = useMemo(() => {
+    if (!reading || deviceOffline) return null;
+    const total = reading.totalSamples;
+    const valid = reading.validSamples;
+    if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(valid)) return null;
+    const clampedValid = clamp(valid, 0, total);
+    const rejected = Math.max(0, total - clampedValid);
+    const failRatePct = (rejected / total) * 100;
+    return { valid: clampedValid, total, rejected, failRatePct };
+  }, [reading, deviceOffline]);
+
+  const syncSettingsToCloud = (overrides = {}) => {
+    const u = cloudUserRef.current;
+    if (!u?.emailVerified) return;
+    const payload = {
+      customDiameterCm: Object.prototype.hasOwnProperty.call(overrides, 'customDiameterCm')
+        ? overrides.customDiameterCm
+        : customDiameterCm,
+      refTempC: Object.prototype.hasOwnProperty.call(overrides, 'refTempC')
+        ? overrides.refTempC
+        : refTempSetting,
+      localCapacityLiters: Object.prototype.hasOwnProperty.call(overrides, 'localCapacityLiters')
+        ? overrides.localCapacityLiters
+        : (localCapacity > 0 ? localCapacity : null),
+      selectedPresetId: Object.prototype.hasOwnProperty.call(overrides, 'selectedPresetId')
+        ? overrides.selectedPresetId
+        : (activePreset?.id ?? ''),
+    };
+    saveDeviceSettingsToCloud(u.uid, payload).catch(() => {});
+  };
+
+  const syncHistoryEntryToCloud = (entry, force = false) => {
+    const u = cloudUserRef.current;
+    if (!u?.emailVerified || !entry?.id) return;
+    const now = Date.now();
+    const last = lastCloudSyncRef.current.get(entry.id) ?? 0;
+    if (!force && now - last < 15000) return;
+    lastCloudSyncRef.current.set(entry.id, now);
+    upsertHistoryEntryToCloud(u.uid, entry).catch(() => {});
+  };
+
+  // Subscribe to Firebase Auth & hydrate settings/history from Firestore when signed in.
+  useEffect(() => {
+    const unsub = subscribeAuth(async (user) => {
+      setCloudUser(user || null);
+      cloudUserRef.current = user || null;
+      if (!user || !user.emailVerified) return;
+      setCloudSyncing(true);
+      try {
+        const [cloudSettings, cloudHistory] = await Promise.all([
+          loadDeviceSettingsFromCloud(user.uid),
+          loadHistoryFromCloud(user.uid),
+        ]);
+        if (cloudSettings) {
+          if (typeof cloudSettings.refTempC === 'number' && Number.isFinite(cloudSettings.refTempC)) {
+            const t = clamp(cloudSettings.refTempC, 0, 60);
+            setRefTempSetting(t);
+            lsSet('toren-ref-temp', String(t));
+          }
+          if (
+            typeof cloudSettings.customDiameterCm === 'number' &&
+            cloudSettings.customDiameterCm >= 4 &&
+            cloudSettings.customDiameterCm <= 400
+          ) {
+            setCustomDiameterCm(cloudSettings.customDiameterCm);
+            lsSet('toren-diameter', String(cloudSettings.customDiameterCm));
+          } else if (cloudSettings.customDiameterCm === null) {
+            setCustomDiameterCm(null);
+            lsSet('toren-diameter', '');
+          }
+          if (
+            typeof cloudSettings.localCapacityLiters === 'number' &&
+            cloudSettings.localCapacityLiters > 0
+          ) {
+            setLocalCapacity(cloudSettings.localCapacityLiters);
+            lsSet('toren-capacity', String(cloudSettings.localCapacityLiters));
+          }
+        }
+        if (Array.isArray(cloudHistory) && cloudHistory.length > 0) {
+          setHistoryEntries((prev) => mergeHistoryLists(prev, cloudHistory));
+        }
+      } catch {
+        // Keep local data silently if initial cloud fetch fails.
+      } finally {
+        setCloudSyncing(false);
+      }
+    });
+    return () => {
+      if (typeof unsub === 'function') unsub();
+    };
+  }, []);
+
+  const handleCloudSignIn = async () => {
+    setCloudSyncing(true);
+    try {
+      await signInWithGoogle();
+    } catch (err) {
+      const code = err?.code || '';
+      if (code !== 'auth/popup-closed-by-user' && code !== 'auth/cancelled-popup-request') {
+        setPopup({
+          tone: 'warn',
+          title: 'Gagal masuk Cloud',
+          message: 'Tidak dapat terhubung ke akun Google untuk sinkronisasi Firebase. Coba lagi.',
+        });
+      }
+    } finally {
+      setCloudSyncing(false);
+    }
+  };
+
+  const handleCloudSignOut = async () => {
+    try {
+      await signOutUser();
+    } catch {
+      setPopup({
+        tone: 'warn',
+        title: 'Gagal keluar Cloud',
+        message: 'Tidak dapat keluar dari akun Firebase saat ini.',
+      });
+    }
+  };
+
+  const handleClearHistory = () => {
+    setHistoryEntries([]);
+    lastCloudSyncRef.current.clear();
+    const u = cloudUserRef.current;
+    if (u?.emailVerified) {
+      clearHistoryInCloud(u.uid).catch(() => {});
+    }
+  };
+
+  // Track online (waktu hidup) and offline (waktu mati) intervals automatically.
+  useEffect(() => {
+    const tr = histTrackRef.current;
+    const nowMs = Date.now();
+    const source = usbConnected ? 'USB' : 'MQTT/WiFi';
+    if (tr.wasOffline === null) {
+      tr.wasOffline = deviceOffline;
+      if (!deviceOffline) {
+        const id = `on-${nowMs}`;
+        tr.onlineId = id;
+        const entry = {
+          id,
+          type: 'online',
+          startMs: nowMs,
+          endMs: null,
+          durationSec: 0,
+          source,
+          reason: 'Terhubung & berjalan normal',
+          rssi: reading?.rssi ?? null,
+          failRatePct: sampleFailInfo?.failRatePct ?? null,
+          active: true,
+        };
+        setHistoryEntries((prev) => {
+          const base = closeActiveEntries(prev, 'offline', nowMs, { reason: 'Koneksi pulih kembali' });
+          return upsertHistoryEntry(base, entry);
+        });
+        syncHistoryEntryToCloud(entry, true);
+      }
+      return;
+    }
+    if (tr.wasOffline === deviceOffline) return;
+    tr.wasOffline = deviceOffline;
+
+    if (deviceOffline) {
+      const id = `off-${nowMs}`;
+      const lastUp = tr.lastUptimeMs;
+      tr.onlineId = null;
+      tr.offlineId = id;
+      const entry = {
+        id,
+        type: 'offline',
+        startMs: nowMs,
+        endMs: null,
+        durationSec: 0,
+        source,
+        reason: 'Koneksi ke ESP32 terputus',
+        rssi: reading?.rssi ?? null,
+        failRatePct: sampleFailInfo?.failRatePct ?? null,
+        active: true,
+      };
+      setHistoryEntries((prev) => {
+        const base = closeActiveEntries(prev, 'online', nowMs, {
+          reason: 'Sesi berakhir (koneksi terputus)',
+          endUptimeMs: lastUp ?? null,
+        });
+        const closedOnline = base.find((e) => e.type === 'online' && e.endMs === nowMs);
+        if (closedOnline) syncHistoryEntryToCloud(closedOnline, true);
+        return upsertHistoryEntry(base, entry);
+      });
+      syncHistoryEntryToCloud(entry, true);
+    } else {
+      const id = `on-${nowMs}`;
+      tr.offlineId = null;
+      tr.onlineId = id;
+      const entry = {
+        id,
+        type: 'online',
+        startMs: nowMs,
+        endMs: null,
+        durationSec: 0,
+        source,
+        reason: 'Terhubung & berjalan normal',
+        rssi: reading?.rssi ?? null,
+        failRatePct: sampleFailInfo?.failRatePct ?? null,
+        active: true,
+      };
+      setHistoryEntries((prev) => {
+        const base = closeActiveEntries(prev, 'offline', nowMs, { reason: 'Koneksi pulih kembali' });
+        const closedOffline = base.find((e) => e.type === 'offline' && e.endMs === nowMs);
+        if (closedOffline) syncHistoryEntryToCloud(closedOffline, true);
+        return upsertHistoryEntry(base, entry);
+      });
+      syncHistoryEntryToCloud(entry, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [deviceOffline, usbConnected]);
+
+  // Track live fill/drain sessions, ESP32 restarts, pump cycles, and alerts from real telemetry.
+  useEffect(() => {
+    if (!reading) return;
+    const tr = histTrackRef.current;
+    const nowMs = Date.now();
+    const pct = water.filledPercent;
+
+    // 1) Restart / boot detection
+    const curBoot = reading.bootCount;
+    const curUp = reading.uptimeMs;
+    const bootIncreased = tr.lastBootCount != null && curBoot != null && curBoot > tr.lastBootCount;
+    const uptimeDropped = tr.lastUptimeMs != null && curUp != null && curUp + 5000 < tr.lastUptimeMs;
+    if (bootIncreased || uptimeDropped) {
+      const rstEntry = {
+        id: `rst-${nowMs}`,
+        type: 'restart',
+        startMs: nowMs,
+        endMs: nowMs,
+        durationSec: 0,
+        reason: reading.resetReason || 'UNKNOWN',
+        bootCount: curBoot ?? null,
+        prevUptimeMs: tr.lastUptimeMs,
+        active: false,
+      };
+      setHistoryEntries((prev) => upsertHistoryEntry(prev, rstEntry));
+      syncHistoryEntryToCloud(rstEntry, true);
+    }
+    if (curBoot != null) tr.lastBootCount = curBoot;
+    if (curUp != null) tr.lastUptimeMs = curUp;
+
+    // 1b) Periodically attach latest RSSI & sample-fail ratio to active online session
+    if (tr.onlineId && !deviceOffline && (reading.rssi != null || sampleFailInfo != null)) {
+      const onlinePatch = {
+        id: tr.onlineId,
+        type: 'online',
+        endMs: nowMs,
+        rssi: reading.rssi ?? null,
+        failRatePct: sampleFailInfo?.failRatePct ?? null,
+        active: true,
+      };
+      setHistoryEntries((prev) => upsertHistoryEntry(prev, onlinePatch));
+      syncHistoryEntryToCloud(onlinePatch, false);
+    }
+
+    // 2) Fill / drain session tracking
+    const nextFlow = water.flow?.state || 'stabil';
+    if (nextFlow === 'mengisi' || nextFlow === 'berkurang') {
+      const entryType = nextFlow === 'mengisi' ? 'fill' : 'drain';
+      if (tr.flowState !== nextFlow || !tr.flowId) {
+        const prevType = tr.flowState === 'mengisi' ? 'fill' : tr.flowState === 'berkurang' ? 'drain' : null;
+        const id = `${entryType}-${nowMs}`;
+        tr.flowState = nextFlow;
+        tr.flowId = id;
+        const flowEntry = {
+          id,
+          type: entryType,
+          startMs: nowMs,
+          endMs: null,
+          durationSec: 0,
+          startPct: pct != null ? pct : null,
+          endPct: pct != null ? pct : null,
+          deltaLiters: water.flow.deltaLiters ?? 0,
+          rateLMin: water.flow.rateLMin ?? 0,
+          rateCmMin: water.flow.rateCmMin ?? 0,
+          active: true,
+        };
+        setHistoryEntries((prev) => {
+          const base = prevType ? closeActiveEntries(prev, prevType, nowMs) : prev;
+          return upsertHistoryEntry(base, flowEntry);
+        });
+        syncHistoryEntryToCloud(flowEntry, true);
+      } else {
+        const activeId = tr.flowId;
+        const flowPatch = {
+          id: activeId,
+          type: entryType,
+          endMs: nowMs,
+          endPct: pct != null ? pct : null,
+          deltaLiters: water.flow.deltaLiters ?? 0,
+          rateLMin: water.flow.rateLMin ?? 0,
+          rateCmMin: water.flow.rateCmMin ?? 0,
+          active: true,
+        };
+        setHistoryEntries((prev) => upsertHistoryEntry(prev, flowPatch));
+        syncHistoryEntryToCloud(flowPatch, false);
+      }
+    } else if (tr.flowState !== 'stabil') {
+      const prevType = tr.flowState === 'mengisi' ? 'fill' : 'drain';
+      const closedId = tr.flowId;
+      tr.flowState = 'stabil';
+      tr.flowId = null;
+      setHistoryEntries((prev) => {
+        const next = closeActiveEntries(prev, prevType, nowMs, {
+          endPct: pct != null ? pct : null,
+        });
+        const closed = closedId ? next.find((e) => e.id === closedId) : null;
+        if (closed) syncHistoryEntryToCloud(closed, true);
+        return next;
+      });
+    }
+
+    // 3) Pump ON/OFF cycle tracking
+    const isPumpOn = reading.relay1 === true;
+    if (isPumpOn && !tr.pumpOn) {
+      const id = `pump-${nowMs}`;
+      tr.pumpOn = true;
+      tr.pumpId = id;
+      const pumpEntry = {
+        id,
+        type: 'pump',
+        startMs: nowMs,
+        endMs: null,
+        durationSec: 0,
+        mode: reading.relay1Mode || 'manual',
+        startPct: pct != null ? pct : null,
+        endPct: null,
+        active: true,
+      };
+      setHistoryEntries((prev) => upsertHistoryEntry(prev, pumpEntry));
+      syncHistoryEntryToCloud(pumpEntry, true);
+    } else if (!isPumpOn && tr.pumpOn) {
+      const closedPumpId = tr.pumpId;
+      tr.pumpOn = false;
+      tr.pumpId = null;
+      setHistoryEntries((prev) => {
+        const next = closeActiveEntries(prev, 'pump', nowMs, {
+          endPct: pct != null ? pct : null,
+        });
+        const closed = closedPumpId ? next.find((e) => e.id === closedPumpId) : null;
+        if (closed) syncHistoryEntryToCloud(closed, true);
+        return next;
+      });
+    }
+
+    // 4) Alert events
+    const curAlert = reading.alertState || 'normal';
+    if (curAlert !== 'normal' && curAlert !== tr.lastAlert) {
+      const message =
+        curAlert === 'bocor'
+          ? 'Indikasi kebocoran / keran terbuka (>= 45 menit turun)'
+          : curAlert === 'pompa-lama'
+            ? 'Pengisian berlangsung lama (>= 60 menit belum penuh)'
+            : 'Permukaan air melewati batas penuh (luber)';
+      const alertEntry = {
+        id: `alt-${nowMs}`,
+        type: 'alert',
+        startMs: nowMs,
+        endMs: nowMs,
+        durationSec: 0,
+        alertKind: curAlert,
+        message,
+        levelPct: pct != null ? pct : null,
+        active: false,
+      };
+      setHistoryEntries((prev) => upsertHistoryEntry(prev, alertEntry));
+      syncHistoryEntryToCloud(alertEntry, true);
+    }
+    tr.lastAlert = curAlert;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reading]);
   const status = levelStatus(water.filledPercent);
   const displayStatus = deviceOffline
     ? { label: 'Perangkat offline', tone: 'red' }
@@ -1260,6 +1826,15 @@ export default function App() {
     effectiveCapacity > 0 && tankSpanCm > 1.5
       ? 2 * Math.sqrt((effectiveCapacity * 1000) / (Math.PI * tankSpanCm))
       : null;
+  const activeDiameterCm = customDiameterCm ?? activePreset?.diameterCm ?? tankDiameterCm ?? null;
+  const diameterSourceLabel =
+    customDiameterCm != null
+      ? 'manual'
+      : activePreset?.diameterCm != null
+        ? 'preset'
+        : tankDiameterCm != null
+          ? 'estimasi'
+          : '—';
   // Input kalibrasi selalu mengikuti angka aktif (device/preset): user tinggal
   // klik angka yang tampil (mis. 12) lalu edit dan tekan Set.
   useEffect(() => {
@@ -1269,6 +1844,12 @@ export default function App() {
   useEffect(() => {
     setCapDraft(draftLitersText(effectiveCapacity));
   }, [effectiveCapacity]);
+  useEffect(() => {
+    setDiameterDraft(customDiameterCm != null ? draftCmText(customDiameterCm) : '');
+  }, [customDiameterCm]);
+  useEffect(() => {
+    setRefTempDraft(draftCmText(refTempSetting));
+  }, [refTempSetting]);
   useEffect(() => {
     if (reading?.relayLowPct != null) setRelayLowDraft(String(Math.round(reading.relayLowPct)));
     if (reading?.relayHighPct != null) setRelayHighDraft(String(Math.round(reading.relayHighPct)));
@@ -1412,6 +1993,13 @@ export default function App() {
     // telemetri baru; input mengikuti nilai aktif saat telemetri masuk.
     setLocalCapacity(0);
     lsSet('toren-capacity', '0');
+    setCustomDiameterCm(null);
+    lsSet('toren-diameter', '');
+    syncSettingsToCloud({
+      customDiameterCm: null,
+      localCapacityLiters: null,
+      selectedPresetId: preset.id,
+    });
     deviceCommand(
       `Preset ${preset.label}`,
       `cal preset ${preset.emptyCm} ${preset.fullCm} ${preset.liters}`,
@@ -1423,6 +2011,7 @@ export default function App() {
     if (text === '') {
       setLocalCapacity(0);
       lsSet('toren-capacity', '0');
+      syncSettingsToCloud({ localCapacityLiters: null });
       if (usbConnected || connection === 'connected') {
         deviceCommand('Reset kapasitas ke otomatis', 'tank reset');
       }
@@ -1441,16 +2030,67 @@ export default function App() {
     if (usbConnected || connection === 'connected') {
       setLocalCapacity(0);
       lsSet('toren-capacity', '0');
+      syncSettingsToCloud({ localCapacityLiters: rounded });
       deviceCommand('Simpan kapasitas ke ESP32', `tank ${rounded}`);
     } else {
       setLocalCapacity(rounded);
       lsSet('toren-capacity', String(rounded));
+      syncSettingsToCloud({ localCapacityLiters: rounded });
       setPopup({
         tone: 'info',
         title: 'Kapasitas lokal disimpan',
         message: `Kapasitas diset ${formatVolume(rounded)} di browser ini (hubungkan ESP32 untuk menyimpan permanen ke alat).`,
       });
     }
+  };
+
+  const commitDiameter = (raw) => {
+    const text = String(raw).trim();
+    if (text === '') {
+      setCustomDiameterCm(null);
+      lsSet('toren-diameter', '');
+      syncSettingsToCloud({ customDiameterCm: null });
+      return;
+    }
+    const v = Number(text);
+    if (!Number.isFinite(v) || v < 4 || v > 400) {
+      setPopup({
+        tone: 'warn',
+        title: 'Diameter tidak valid',
+        message: 'Isi diameter tangki antara 4 sampai 400 cm, atau kosongkan untuk mengikuti preset / estimasi otomatis.',
+      });
+      return;
+    }
+    const rounded = Math.round(v * 10) / 10;
+    setCustomDiameterCm(rounded);
+    lsSet('toren-diameter', String(rounded));
+    syncSettingsToCloud({ customDiameterCm: rounded });
+    if (usbConnected || connection === 'connected') {
+      deviceCommand('Set diameter tangki', `tank auto ${rounded}`);
+    }
+  };
+
+  const commitRefTemp = (raw) => {
+    const text = String(raw).trim();
+    if (text === '') {
+      setRefTempSetting(28);
+      lsSet('toren-ref-temp', '28');
+      syncSettingsToCloud({ refTempC: 28 });
+      return;
+    }
+    const v = Number(text);
+    if (!Number.isFinite(v) || v < 0 || v > 60) {
+      setPopup({
+        tone: 'warn',
+        title: 'Suhu acuan tidak valid',
+        message: 'Isi suhu udara acuan antara 0 sampai 60 °C (umumnya 25–35 °C di Indonesia).',
+      });
+      return;
+    }
+    const rounded = Math.round(v * 10) / 10;
+    setRefTempSetting(rounded);
+    lsSet('toren-ref-temp', String(rounded));
+    syncSettingsToCloud({ refTempC: rounded });
   };
 
   const formatUptime = (ms) => {
@@ -1591,6 +2231,7 @@ export default function App() {
 
         <nav className="nav-links" aria-label="Navigasi halaman">
           <a href="#ringkasan" className={`nav-link${view === VIEW_DASHBOARD ? ' active' : ''}`} aria-current={view === VIEW_DASHBOARD ? 'page' : undefined}>{Icons.gauge}<span>Ringkasan</span></a>
+          <a href="#/histori" className={`nav-link${view === VIEW_HISTORY ? ' active' : ''}`} aria-current={view === VIEW_HISTORY ? 'page' : undefined}>{Icons.history}<span>Histori</span></a>
           <a href="#/log" className={`nav-link${view === VIEW_LOG ? ' active' : ''}`} aria-current={view === VIEW_LOG ? 'page' : undefined}>{Icons.terminal}<span>Log Serial</span></a>
           <a href="#/3d" className={`nav-link${view === VIEW_TANK3D ? ' active' : ''}`} aria-current={view === VIEW_TANK3D ? 'page' : undefined}>{Icons.droplet}<span>Tangki 3D</span></a>
           <a href="#/ultrasonic" className={`nav-link${view === VIEW_ULTRASONIC ? ' active' : ''}`} aria-current={view === VIEW_ULTRASONIC ? 'page' : undefined}>{Icons.waves}<span>Uji Ultrasonik</span></a>
@@ -1607,6 +2248,22 @@ export default function App() {
               {devicePillState === 'online' ? 'Perangkat online' : devicePillState === 'offline' ? 'Perangkat offline' : 'Perangkat ?'}
             </div>
           )}
+          <button
+            type="button"
+            className={`pill-btn small cloud-sync-btn${cloudUser ? ' is-cloud-on' : ''}`}
+            onClick={cloudUser ? handleCloudSignOut : handleCloudSignIn}
+            disabled={cloudSyncing}
+            title={
+              cloudUser
+                ? `Cloud aktif (${cloudUser.email}) — klik untuk keluar`
+                : 'Masuk dengan Google untuk sinkronisasi pengaturan & histori ke Firebase'
+            }
+          >
+            {Icons.cloud}
+            <span className="cloud-sync-label">
+              {cloudSyncing ? 'Sinkron…' : cloudUser ? 'Cloud Aktif' : 'Cloud'}
+            </span>
+          </button>
           <button
             type="button"
             className={`icon-btn${notifyEnabled ? ' active' : ''}`}
@@ -1645,7 +2302,34 @@ export default function App() {
 
       {isPageView(view) ? (
         <>
-          {view === VIEW_LOG ? (
+          {view === VIEW_HISTORY ? (
+            <Tank3DErrorBoundary
+              key="history"
+              fallback={
+                <div className="secondary-text">
+                  Halaman histori gagal dimuat. <button type="button" className="pill-btn small" onClick={() => window.location.reload()}>Muat ulang</button>
+                </div>
+              }
+            >
+              <Suspense fallback={<div className="secondary-text">Memuat histori…</div>}>
+                <HistoryPage
+                  entries={historyEntries}
+                  onClearHistory={handleClearHistory}
+                  onBack={goDashboard}
+                  envLabel={APP_ENV_LABEL}
+                  envOffline={deviceOffline}
+                  deviceOffline={deviceOffline}
+                  deviceUptimeMs={deviceOffline ? null : (reading?.uptimeMs ?? null)}
+                  deviceBootCount={deviceOffline ? null : (reading?.bootCount ?? null)}
+                  cloudUser={cloudUser}
+                  cloudSyncing={cloudSyncing}
+                  onCloudSignIn={handleCloudSignIn}
+                  onCloudSignOut={handleCloudSignOut}
+                  clockNowMs={clockNow.getTime()}
+                />
+              </Suspense>
+            </Tank3DErrorBoundary>
+          ) : view === VIEW_LOG ? (
             <Tank3DErrorBoundary
               key="log"
               fallback={
@@ -1701,7 +2385,7 @@ export default function App() {
                     volumeLiter={water.filledLiters}
                     remainingLiter={water.unfilledLiters}
                     tankCapacityLiters={effectiveCapacity || null}
-                    diameterCm={tankDiameterCm}
+                    diameterCm={activeDiameterCm}
                     autoRotate={true}
                     onBack={goDashboard}
                     envLabel={APP_ENV_LABEL}
@@ -1740,7 +2424,7 @@ export default function App() {
                   volumeLiter={water.filledLiters}
                   remainingLiter={water.unfilledLiters}
                   tankCapacityLiters={effectiveCapacity || null}
-                  diameterCm={tankDiameterCm}
+                  diameterCm={activeDiameterCm}
                   tempC={reading?.tempC ?? null}
                   envOffline={deviceOffline}
                   onBack={goDashboard}
@@ -1759,171 +2443,490 @@ export default function App() {
 
         <section id="ringkasan" className="hero-grid" aria-label="Ringkasan level">
           <div className="card level-card">
-            <div className="level-top-row">
-              <div className="eyebrow">Level Air</div>
-              <div className="segmented unit-seg" role="tablist" aria-label="Satuan tampilan utama">
-                {['%', 'cm', 'L'].map((u) => (
-                  <button
-                    key={u}
-                    type="button"
-                    role="tab"
-                    aria-selected={heroUnit === u}
-                    className={heroUnit === u ? 'selected' : ''}
-                    onClick={() => setHeroUnit(u)}
-                  >
-                    {u}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="large-percent">{heroValue}</div>
-            <div className="level-meta">
-              <span className={`chip ${displayStatus.tone}`}>
-                {(displayStatus.tone === 'red' || displayStatus.tone === 'orange') && (
-                  <span className="chip-dot" aria-hidden="true" />
-                )}
-                {displayStatus.label}
-              </span>
-              <span className="secondary-text">
-                {receivedAt
-                  ? `Diperbarui ${receivedAt.toLocaleTimeString('id-ID')}`
-                  : 'Menunggu data dari sensor…'}
-              </span>
-            </div>
+            {(() => {
+              const pumpLow = clamp(Number.isFinite(reading?.relayLowPct) ? reading.relayLowPct : 20, 0, 95);
+              const pumpHigh = clamp(Number.isFinite(reading?.relayHighPct) ? reading.relayHighPct : 90, 5, 100);
+              const hasDaily = reading?.todayFilledLiter != null || reading?.todayUsedLiter != null;
+              const altUnits = [
+                heroUnit !== '%' && (water.filledPercent != null ? `${water.filledPercent.toFixed(1)}%` : '—%'),
+                heroUnit !== 'cm' && (water.filledCm != null ? `${water.filledCm.toFixed(1)} cm` : '— cm'),
+                heroUnit !== 'L' && (effectiveVolume != null ? formatVolume(effectiveVolume) : '— L'),
+              ].filter(Boolean);
+              const fillPct = water.filledPercent != null ? clamp(water.filledPercent, 0, 100) : 0;
+              const unfilledPct = water.unfilledPercent != null ? clamp(water.unfilledPercent, 0, 100) : 0;
+              const sourceLabel = usbConnected
+                ? 'USB Serial'
+                : connection === 'connected' && deviceStatus !== 'offline'
+                  ? 'MQTT Cloud'
+                  : 'Offline';
+              const refTemp = effectiveRefTemp;
+              const isLiveTemp = reading?.tempC != null;
+              return (
+                <>
+                  <div className="level-top-row">
+                    <div className="level-top-left">
+                      <span className="eyebrow">Level Air</span>
+                      <span className="level-source-tag">{sourceLabel}</span>
+                    </div>
+                    <div className="segmented unit-seg" role="tablist" aria-label="Satuan tampilan utama">
+                      {['%', 'cm', 'L'].map((u) => (
+                        <button
+                          key={u}
+                          type="button"
+                          role="tab"
+                          aria-selected={heroUnit === u}
+                          className={heroUnit === u ? 'selected' : ''}
+                          onClick={() => setHeroUnit(u)}
+                        >
+                          {u}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
-            <div className="level-fill" aria-hidden="true">
-              <div
-                className={`level-fill-bar tone-${displayStatus.tone}${reading?.stale ? ' is-stale' : ''}`}
-                style={{ width: `${water.filledPercent ?? 0}%` }}
-              />
-            </div>
-            <div className="level-ticks" aria-hidden="true">
-              <span>0</span><span>25</span><span>50</span><span>75</span><span>100</span>
-            </div>
+                  <div className="level-hero-row">
+                    <div className="level-hero-main">
+                      <div className="large-percent">{heroValue}</div>
+                      <div className="level-alt-units" aria-label="Konversi satuan lain">
+                        {altUnits.map((val, idx) => (
+                          <span key={idx} className="level-alt-pill">{val}</span>
+                        ))}
+                      </div>
+                    </div>
 
-            {reading?.alertState && reading.alertState !== 'normal' && (
-              <div className="target-banner tone-red" role="alert">
-                <div className="target-banner-main">
-                  <span className="target-banner-badge">
-                    {reading.alertState === 'bocor'
-                      ? 'Peringatan: Indikasi Kebocoran / Keran Terbuka'
-                      : reading.alertState === 'pompa-lama'
-                        ? 'Peringatan: Pengisian Berlangsung Lama'
-                        : 'Peringatan: Air Melampaui Batas Penuh (Luber)'}
-                  </span>
-                  <span className="target-banner-desc">
-                    {reading.alertState === 'bocor'
-                      ? 'Permukaan air turun terus selama >= 45 menit tanpa berhenti — periksa keran atau pipa.'
-                      : reading.alertState === 'pompa-lama'
-                        ? 'Air mengisi >= 60 menit namun belum penuh — periksa pompa atau debit sumber air.'
-                        : 'Permukaan air melewati celah aman sensor di tutup atas.'}
-                  </span>
-                </div>
-              </div>
-            )}
+                    <div className="level-daily-box" aria-label="Ringkasan pemakaian hari ini">
+                      <div className="level-daily-item">
+                        <span className="level-daily-label">Diisi hari ini</span>
+                        <span className={`level-daily-val${hasDaily ? ' is-fill' : ''}`}>
+                          {reading?.todayFilledLiter != null ? `+${formatVolume(reading.todayFilledLiter)}` : '—'}
+                        </span>
+                      </div>
+                      <span className="level-daily-divider" aria-hidden="true" />
+                      <div className="level-daily-item">
+                        <span className="level-daily-label">Dipakai hari ini</span>
+                        <span className={`level-daily-val${hasDaily ? ' is-use' : ''}`}>
+                          {reading?.todayUsedLiter != null ? `-${formatVolume(reading.todayUsedLiter)}` : '—'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
 
-            <div className={`target-banner tone-${targetInfo.tone}`} role="status">
-              <div className="target-banner-main">
-                <span className="target-banner-badge">{targetInfo.badge}</span>
-                <span className="target-banner-desc">{targetInfo.description}</span>
-              </div>
-              {targetInfo.canForceWaterLock && (
-                <button
-                  type="button"
-                  className="pill-btn small"
-                  onClick={() => deviceCommand('Kunci target sebagai air', 'target lock')}
-                  title="Klik bila sensor sebenarnya sudah dipasang menghadap permukaan air tenang"
-                >
-                  Ini permukaan air
-                </button>
-              )}
-            </div>
+                  <div className="level-meta">
+                    <span className={`chip ${displayStatus.tone}`}>
+                      {(displayStatus.tone === 'red' || displayStatus.tone === 'orange') && (
+                        <span className="chip-dot" aria-hidden="true" />
+                      )}
+                      {displayStatus.label}
+                    </span>
+                    <span className="secondary-text">
+                      {receivedAt
+                        ? `Diperbarui ${receivedAt.toLocaleTimeString('id-ID')}`
+                        : 'Menunggu data dari sensor…'}
+                    </span>
+                    <span className="level-thresh-summary">
+                      <span className="level-thresh-dot is-low" aria-hidden="true" />
+                      ON ≤{Math.round(pumpLow)}%
+                      <span className="level-thresh-sep" aria-hidden="true">·</span>
+                      <span className="level-thresh-dot is-high" aria-hidden="true" />
+                      OFF ≥{Math.round(pumpHigh)}%
+                    </span>
+                  </div>
 
-            <div className="water-auto-grid" aria-label="Perhitungan air otomatis">
-              <div className="water-tile">
-                <span className="water-tile-label">Air Terisi</span>
-                <span className="water-tile-value">
-                  {water.filledLiters != null ? formatVolume(water.filledLiters) : '—'}
-                </span>
-                <span className="water-tile-note">
-                  {water.filledPercent != null
-                    ? `${water.filledPercent.toFixed(1)}% · tinggi ${water.filledCm?.toFixed(1) ?? '0.0'} cm`
-                    : water.lastWaterPercent != null
-                      ? `Terakhir terkunci ${water.lastWaterPercent.toFixed(1)}% (${formatVolume(water.lastWaterLiters)})`
-                      : 'Menunggu target air'}
-                </span>
-              </div>
+                  <div className="level-fill-wrap">
+                    <div className="level-fill" aria-hidden="true">
+                      <div
+                        className={`level-fill-bar tone-${displayStatus.tone}${reading?.stale ? ' is-stale' : ''}`}
+                        style={{ width: `${fillPct}%` }}
+                      />
+                      <span
+                        className="level-fill-marker is-low"
+                        style={{ left: `${pumpLow}%` }}
+                        title={`Pompa nyala ≤ ${Math.round(pumpLow)}%`}
+                      />
+                      <span
+                        className="level-fill-marker is-high"
+                        style={{ left: `${pumpHigh}%` }}
+                        title={`Pompa mati ≥ ${Math.round(pumpHigh)}%`}
+                      />
+                    </div>
+                    <div className="level-ticks" aria-hidden="true">
+                      <span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span>
+                    </div>
+                  </div>
 
-              <div className="water-tile">
-                <span className="water-tile-label">Belum Terisi</span>
-                <span className="water-tile-value">
-                  {water.unfilledLiters != null ? formatVolume(water.unfilledLiters) : '—'}
-                </span>
-                <span className="water-tile-note">
-                  {water.unfilledPercent != null
-                    ? `${water.unfilledPercent.toFixed(1)}% kosong · kurang ${water.unfilledCm?.toFixed(1) ?? '0.0'} cm`
-                    : `Kapasitas ${formatVolume(effectiveCapacity)} (${water.capacitySource})`}
-                </span>
-              </div>
-
-              <div className={`water-tile flow-${water.flow.state}`}>
-                <span className="water-tile-label">
-                  {water.flow.state === 'mengisi'
-                    ? 'Sedang Mengisi ↑'
-                    : water.flow.state === 'berkurang'
-                      ? 'Sedang Berkurang ↓'
-                      : 'Perubahan / Pengisian'}
-                </span>
-                <span className="water-tile-value">
-                  {water.flow.state === 'mengisi'
-                    ? `Naik +${Math.abs(water.flow.deltaCm).toFixed(1)} cm`
-                    : water.flow.state === 'berkurang'
-                      ? `Turun -${Math.abs(water.flow.deltaCm).toFixed(1)} cm`
-                      : Math.abs(water.flow.deltaCm) >= 0.3
-                        ? `${water.flow.deltaCm >= 0 ? 'Naik +' : 'Turun -'}${Math.abs(water.flow.deltaCm).toFixed(1)} cm`
-                        : 'Stabil (0 cm)'}
-                </span>
-                <span className="water-tile-note">
-                  {water.flow.state === 'mengisi' ? (
-                    <>
-                      <b>{formatSignedVolume(Math.abs(water.flow.deltaLiters))}</b> (+{Math.abs(water.flow.deltaPct).toFixed(1)}%) ·{' '}
-                      +{water.flow.rateCmMin.toFixed(1)} cm/mnt ({formatSignedVolume(water.flow.rateLMin)}/mnt)
-                      {water.flow.etaSec != null ? ` · penuh ~${formatDurationId(water.flow.etaSec)}` : ''}
-                    </>
-                  ) : water.flow.state === 'berkurang' ? (
-                    <>
-                      <b>{formatSignedVolume(-Math.abs(water.flow.deltaLiters))}</b> (-{Math.abs(water.flow.deltaPct).toFixed(1)}%) ·{' '}
-                      {water.flow.rateCmMin.toFixed(1)} cm/mnt ({formatSignedVolume(water.flow.rateLMin)}/mnt)
-                    </>
-                  ) : Math.abs(water.flow.deltaCm) >= 0.3 ? (
-                    <>
-                      Sesi terakhir {formatSignedVolume(water.flow.deltaLiters)} ({water.flow.deltaPct >= 0 ? '+' : ''}
-                      {water.flow.deltaPct.toFixed(1)}%)
-                    </>
-                  ) : (
-                    'Otomatis menghitung kenaikan saat air diisi'
+                  {reading?.alertState && reading.alertState !== 'normal' && (
+                    <div className="target-banner tone-red" role="alert">
+                      <div className="target-banner-main">
+                        <span className="target-banner-badge">
+                          {reading.alertState === 'bocor'
+                            ? 'Peringatan: Indikasi Kebocoran / Keran Terbuka'
+                            : reading.alertState === 'pompa-lama'
+                              ? 'Peringatan: Pengisian Berlangsung Lama'
+                              : 'Peringatan: Air Melampaui Batas Penuh (Luber)'}
+                        </span>
+                        <span className="target-banner-desc">
+                          {reading.alertState === 'bocor'
+                            ? 'Permukaan air turun terus selama >= 45 menit tanpa berhenti — periksa keran atau pipa.'
+                            : reading.alertState === 'pompa-lama'
+                              ? 'Air mengisi >= 60 menit namun belum penuh — periksa pompa atau debit sumber air.'
+                              : 'Permukaan air melewati celah aman sensor di tutup atas.'}
+                        </span>
+                      </div>
+                    </div>
                   )}
-                </span>
-              </div>
-            </div>
 
-            {reading?.qualityScore != null && (
-              <div className="quality-row">
-                <span>Kualitas pantulan</span>
-                <div className="quality-meter" aria-hidden="true">
-                  <div style={{ width: `${reading.qualityScore}%` }} />
-                </div>
-                <span className="quality-score">
-                  {reading.quality} ({reading.qualityScore})
-                </span>
-              </div>
-            )}
+                  <div className={`target-banner tone-${targetInfo.tone}`} role="status">
+                    <div className="target-banner-main">
+                      <span className="target-banner-badge">{targetInfo.badge}</span>
+                      <span className="target-banner-desc">{targetInfo.description}</span>
+                    </div>
+                    {targetInfo.canForceWaterLock && (
+                      <button
+                        type="button"
+                        className="pill-btn small"
+                        onClick={() => deviceCommand('Kunci target sebagai air', 'target lock')}
+                        title="Klik bila sensor sebenarnya sudah dipasang menghadap permukaan air tenang"
+                      >
+                        Ini permukaan air
+                      </button>
+                    )}
+                  </div>
 
+                  <div className="water-auto-grid" aria-label="Perhitungan air otomatis">
+                    <div className="water-tile">
+                      <span className="water-tile-label">Air Terisi</span>
+                      <span className="water-tile-value">
+                        {water.filledLiters != null ? formatVolume(water.filledLiters) : '—'}
+                      </span>
+                      <div className="water-mini-bar" aria-hidden="true">
+                        <div className="water-mini-fill is-filled" style={{ width: `${fillPct}%` }} />
+                      </div>
+                      <span className="water-tile-note">
+                        {water.filledPercent != null
+                          ? `${water.filledPercent.toFixed(1)}% · tinggi ${water.filledCm?.toFixed(1) ?? '0.0'} cm`
+                          : water.lastWaterPercent != null
+                            ? `Terakhir terkunci ${water.lastWaterPercent.toFixed(1)}% (${formatVolume(water.lastWaterLiters)})`
+                            : 'Menunggu target air'}
+                      </span>
+                    </div>
+
+                    <div className="water-tile">
+                      <span className="water-tile-label">Belum Terisi</span>
+                      <span className="water-tile-value">
+                        {water.unfilledLiters != null ? formatVolume(water.unfilledLiters) : '—'}
+                      </span>
+                      <div className="water-mini-bar" aria-hidden="true">
+                        <div className="water-mini-fill is-empty" style={{ width: `${unfilledPct}%` }} />
+                      </div>
+                      <span className="water-tile-note">
+                        {water.unfilledPercent != null
+                          ? `${water.unfilledPercent.toFixed(1)}% kosong · kurang ${water.unfilledCm?.toFixed(1) ?? '0.0'} cm`
+                          : `Kapasitas ${formatVolume(effectiveCapacity)} (${water.capacitySource})`}
+                      </span>
+                    </div>
+
+                    <div className={`water-tile flow-${water.flow.state}`}>
+                      <span className="water-tile-label">
+                        {water.flow.state === 'mengisi'
+                          ? 'Sedang Mengisi ↑'
+                          : water.flow.state === 'berkurang'
+                            ? 'Sedang Berkurang ↓'
+                            : 'Perubahan / Pengisian'}
+                      </span>
+                      <span className="water-tile-value">
+                        {water.flow.state === 'mengisi'
+                          ? `Naik +${Math.abs(water.flow.deltaCm).toFixed(1)} cm`
+                          : water.flow.state === 'berkurang'
+                            ? `Turun -${Math.abs(water.flow.deltaCm).toFixed(1)} cm`
+                            : Math.abs(water.flow.deltaCm) >= 0.3
+                              ? `${water.flow.deltaCm >= 0 ? 'Naik +' : 'Turun -'}${Math.abs(water.flow.deltaCm).toFixed(1)} cm`
+                              : 'Stabil (0 cm)'}
+                      </span>
+                      <span className="water-tile-note">
+                        {water.flow.state === 'mengisi' ? (
+                          <>
+                            <b>{formatSignedVolume(Math.abs(water.flow.deltaLiters))}</b> (+{Math.abs(water.flow.deltaPct).toFixed(1)}%) ·{' '}
+                            +{water.flow.rateCmMin.toFixed(1)} cm/mnt ({formatSignedVolume(water.flow.rateLMin)}/mnt)
+                            {water.flow.etaSec != null ? ` · penuh ~${formatDurationId(water.flow.etaSec)}` : ''}
+                          </>
+                        ) : water.flow.state === 'berkurang' ? (
+                          <>
+                            <b>{formatSignedVolume(-Math.abs(water.flow.deltaLiters))}</b> (-{Math.abs(water.flow.deltaPct).toFixed(1)}%) ·{' '}
+                            {water.flow.rateCmMin.toFixed(1)} cm/mnt ({formatSignedVolume(water.flow.rateLMin)}/mnt)
+                          </>
+                        ) : Math.abs(water.flow.deltaCm) >= 0.3 ? (
+                          <>
+                            Sesi terakhir {formatSignedVolume(water.flow.deltaLiters)} ({water.flow.deltaPct >= 0 ? '+' : ''}
+                            {water.flow.deltaPct.toFixed(1)}%)
+                          </>
+                        ) : (
+                          'Otomatis menghitung kenaikan saat air diisi'
+                        )}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="level-telemetry-strip" aria-label="Telemetri sensor">
+                    <div className="level-tele-quality">
+                      <span className="level-tele-label">Kualitas pantulan</span>
+                      <div className="quality-meter" aria-hidden="true">
+                        <div style={{ width: `${reading?.qualityScore ?? 0}%` }} />
+                      </div>
+                      <span className="quality-score">
+                        {reading?.qualityScore != null ? `${reading.quality} (${reading.qualityScore})` : '—'}
+                      </span>
+                    </div>
+
+                    <div className="level-tele-chips">
+                      <span className="level-tele-chip">
+                        Gelombang <b>{reading?.spreadCm != null ? `±${reading.spreadCm.toFixed(1)} cm` : '—'}</b>
+                      </span>
+                      <span className="level-tele-chip">
+                        Suhu acuan <b>{refTemp.toFixed(0)} °C{isLiveTemp ? ' · live' : ''}</b>
+                      </span>
+                      <span
+                        className={`level-tele-chip${
+                          sampleFailInfo
+                            ? sampleFailInfo.failRatePct >= 40
+                              ? ' is-bad'
+                              : sampleFailInfo.failRatePct >= 15
+                                ? ' is-warn'
+                                : ''
+                            : ''
+                        }`}
+                      >
+                        Sampel gagal{' '}
+                        <b>
+                          {sampleFailInfo
+                            ? `${Math.round(sampleFailInfo.failRatePct)}% (${sampleFailInfo.rejected}/${sampleFailInfo.total})`
+                            : '—'}
+                        </b>
+                      </span>
+                      <span
+                        className={`level-tele-chip${
+                          !deviceOffline && reading?.rssi != null
+                            ? reading.rssi <= -85
+                              ? ' is-bad'
+                              : reading.rssi <= -75
+                                ? ' is-warn'
+                                : ''
+                            : ''
+                        }`}
+                      >
+                        WiFi <b>{!deviceOffline && reading?.rssi != null ? `${Math.round(reading.rssi)} dBm` : '—'}</b>
+                      </span>
+                      <span className="level-tele-chip">
+                        Rentang <b>{fmtCmId(water.fullCm)}–{fmtCmId(water.emptyCm)}</b>
+                      </span>
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
           </div>
 
           <div className="card tank-card">
-            <TankGauge levelPercent={water.filledPercent ?? water.lastWaterPercent ?? null} />
+            {(() => {
+              const pumpLow = reading?.relayLowPct ?? 20;
+              const pumpHigh = reading?.relayHighPct ?? 90;
+              const pumpConnected = !deviceOffline && reading?.relay1Mode != null;
+              const pumpStateText = !pumpConnected
+                ? 'Offline'
+                : reading.relay1
+                  ? `ON · ${reading.relay1Mode === 'auto' ? 'Auto' : 'Manual'}`
+                  : `OFF · ${reading.relay1Mode === 'auto' ? 'Auto' : 'Manual'}`;
+              const pumpStateClass = !pumpConnected
+                ? 'is-offline'
+                : reading.relay1
+                  ? 'is-on'
+                  : 'is-off';
+              const tankModelLabel = activePreset?.model
+                ? `${activePreset.model} · ${formatVolume(effectiveCapacity)}`
+                : `Kustom · ${formatVolume(effectiveCapacity)}`;
+              const gaugeLevel = water.filledPercent ?? water.lastWaterPercent ?? null;
+              return (
+                <>
+                  <div className="tank-card-head">
+                    <span className="eyebrow">Visual Tangki</span>
+                    <span className="tank-model-badge">{tankModelLabel}</span>
+                  </div>
+
+                  <div className="tank-stage">
+                    <TankGauge
+                      levelPercent={gaugeLevel}
+                      tone={displayStatus.tone}
+                      lowPct={pumpLow}
+                      highPct={pumpHigh}
+                      measuredCm={targetInfo.measuredCm}
+                      emptyCm={water.emptyCm}
+                      stale={Boolean(reading?.stale)}
+                    />
+                  </div>
+
+                  <div className="tank-specs-grid" aria-label="Ringkasan fisik dan pompa tangki">
+                    <div className="tank-spec-tile">
+                      <span className="tank-spec-label">Celah sensor</span>
+                      <span className="tank-spec-value">
+                        {targetInfo.measuredCm != null ? fmtCmId(targetInfo.measuredCm) : '—'}
+                      </span>
+                      <span className="tank-spec-sub">Penuh {fmtCmId(water.fullCm)}</span>
+                    </div>
+
+                    <div className="tank-spec-tile">
+                      <span className="tank-spec-label">Tinggi air</span>
+                      <span className="tank-spec-value">
+                        {water.filledCm != null ? fmtCmId(water.filledCm) : '—'}
+                      </span>
+                      <span className="tank-spec-sub">Maks {fmtCmId(water.spanCm)}</span>
+                    </div>
+
+                    <div className="tank-spec-tile">
+                      <span className="tank-spec-label">Kapasitas</span>
+                      <span className="tank-spec-value">{formatVolume(effectiveCapacity)}</span>
+                      <span className="tank-spec-sub">
+                        {activeDiameterCm ? `Ø${Math.round(activeDiameterCm)} cm · ` : ''}
+                        {water.capacitySource}
+                      </span>
+                    </div>
+
+                    <div className="tank-spec-tile">
+                      <span className="tank-spec-label">Pompa isi</span>
+                      <span className={`tank-spec-value tank-pump-val ${pumpStateClass}`}>
+                        {pumpStateText}
+                      </span>
+                      <span className="tank-spec-sub">
+                        Auto ≤{Math.round(pumpLow)}% · ≥{Math.round(pumpHigh)}%
+                      </span>
+                    </div>
+                  </div>
+                </>
+              );
+            })()}
           </div>
+
+          {(() => {
+            const errProfile = computeSizeErrorProfile({
+              emptyCm: water.emptyCm,
+              fullCm: water.fullCm,
+              capacityLiters: effectiveCapacity,
+              diameterCm: activeDiameterCm,
+              refTempC: effectiveRefTemp,
+              liveTempC: reading?.tempC ?? null,
+              spreadCm: !deviceOffline ? (reading?.spreadCm ?? null) : null,
+              qualityScore: !deviceOffline ? (reading?.qualityScore ?? null) : null,
+              failRatePct: !deviceOffline ? (sampleFailInfo?.failRatePct ?? null) : null,
+              rssi: !deviceOffline ? (reading?.rssi ?? null) : null,
+              presetLabel: activePreset?.label ?? null,
+              presetModel: activePreset?.model ?? null,
+            });
+            const riskLabel =
+              errProfile.risk === 'tinggi'
+                ? 'Risiko Tinggi'
+                : errProfile.risk === 'sedang'
+                  ? 'Risiko Sedang'
+                  : 'Risiko Rendah';
+            const fmtPctErr = (v) => `±${v.toFixed(v < 1 ? 2 : 1).replace('.', ',')}%`;
+            const fmtCmErr = (v) => `±${v.toFixed(v < 1 ? 2 : 1).replace('.', ',')} cm`;
+            const coneText =
+              errProfile.coneRatio != null && activeDiameterCm
+                ? `Ø${Math.round(errProfile.coneCm)} / ${Math.round(activeDiameterCm)} cm`
+                : `Ø${Math.round(errProfile.coneCm)} cm`;
+            return (
+              <div className={`card err-rate-card is-${errProfile.risk}`} aria-label="Estimasi error rate per ukuran wadah">
+                <div className="err-rate-head">
+                  <div className="err-rate-title-group">
+                    <span className="eyebrow">Estimasi Error Rate · {errProfile.sizeLabel}</span>
+                    <div className="err-rate-hero">
+                      <span className={`err-rate-pct is-${errProfile.risk}`}>
+                        {fmtPctErr(errProfile.totalErrPct)}
+                      </span>
+                      <span className="err-rate-eq">
+                        {fmtCmErr(errProfile.totalErrCm)}
+                        {effectiveCapacity > 0 ? ` · ±${formatVolume(errProfile.totalErrLiters)}` : ''}
+                      </span>
+                      <span className={`err-risk-badge is-${errProfile.risk}`}>{riskLabel}</span>
+                    </div>
+                  </div>
+
+                  <div className="err-rate-breakdown" aria-label="Rincian sumber error">
+                    <button
+                      type="button"
+                      className="err-mini-chip has-tip"
+                      aria-label={`Sensor ${fmtPctErr(errProfile.sensorErrPct)}. Klik atau arahkan kursor untuk penjelasan.`}
+                    >
+                      <span>Sensor <b>{fmtPctErr(errProfile.sensorErrPct)}</b></span>
+                      <span className="err-tip-icon" aria-hidden="true">?</span>
+                      <span className="err-tip-popover" role="tooltip">
+                        <b>Resolusi Sensor HC-SR04</b>
+                        Ketelitian bawaan sensor (±0,3 cm) dibanding tinggi air aktif wadah ({Math.round(errProfile.spanCm)} cm). Makin dangkal wadah, persen error makin besar.
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="err-mini-chip has-tip"
+                      aria-label={`Suhu ${fmtPctErr(errProfile.tempErrPct)}. Klik atau arahkan kursor untuk penjelasan.`}
+                    >
+                      <span>Suhu {errProfile.hasLiveTemp ? '(live)' : '(±5 °C)'} <b>{fmtPctErr(errProfile.tempErrPct)}</b></span>
+                      <span className="err-tip-icon" aria-hidden="true">?</span>
+                      <span className="err-tip-popover" role="tooltip">
+                        <b>Drift Suhu Udara</b>
+                        Kecepatan suara berubah ~0,17%/°C. {errProfile.hasLiveTemp
+                          ? 'Sensor suhu aktif mengompensasi otomatis (sisa error ±0,5 °C).'
+                          : 'Tanpa sensor suhu aktif, perubahan ±5 °C di ruang toren ikut menggeser hasil baca.'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className="err-mini-chip has-tip is-align-end"
+                      aria-label={`Kerucut ${coneText}. Klik atau arahkan kursor untuk penjelasan.`}
+                    >
+                      <span>Kerucut <b>{coneText}</b></span>
+                      <span className="err-tip-icon" aria-hidden="true">?</span>
+                      <span className="err-tip-popover" role="tooltip">
+                        <b>Lebar Kerucut Pantulan (30°)</b>
+                        Perkiraan lebar sorot ultrasonik di dasar wadah dibanding diameter tangki. Jika Ø kerucut lebih besar dari Ø tangki, sinyal berisiko memantul ke dinding samping.
+                      </span>
+                    </button>
+
+                    {errProfile.liveSpreadCm > 0 && (
+                      <button
+                        type="button"
+                        className="err-mini-chip has-tip is-warn is-align-end"
+                        aria-label={`Riak ${fmtCmErr(errProfile.liveSpreadCm)}. Klik atau arahkan kursor untuk penjelasan.`}
+                      >
+                        <span>Riak <b>{fmtCmErr(errProfile.liveSpreadCm)}</b></span>
+                        <span className="err-tip-icon" aria-hidden="true">?</span>
+                        <span className="err-tip-popover" role="tooltip">
+                          <b>Riak / Fluktuasi Langsung</b>
+                          Selisih antar bacaan berurutan akibat gelombang, angin, atau cipratan air masuk di bawah sensor.
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="err-factors-grid">
+                  {errProfile.factors.map((f) => (
+                    <article key={f.id} className={`err-factor-item is-${f.severity}`}>
+                      <div className="err-factor-head">
+                        <span className={`err-factor-dot is-${f.severity}`} aria-hidden="true" />
+                        <strong>{f.title}</strong>
+                        <span className="err-factor-impact">{f.impact}</span>
+                      </div>
+                      <p className="err-factor-line">
+                        <b>Penyebab:</b> {f.cause}
+                      </p>
+                      <p className="err-factor-line is-fix">
+                        <b>Cara anulir:</b> {f.fix}
+                      </p>
+                    </article>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
         </section>
 
         {/* 3D hanya di halaman khusus #/3d dan #/ultrasonic — tidak ada panel 3D di dashboard. */}
@@ -1954,7 +2957,7 @@ export default function App() {
                 Math.abs(water.fullCm - preset.fullCm) < 0.6;
               const meta = preset.model
                 ? `${preset.model}${preset.diameterCm && preset.heightCm ? ` · Ø${Math.round(preset.diameterCm)}×${Math.round(preset.heightCm)}` : ''}`
-                : `${fmtCmId(preset.emptyCm - preset.fullCm)} air`;
+                : `${fmtCmId(preset.emptyCm - preset.fullCm)} air${preset.diameterCm ? ` · Ø${fmtCmId(preset.diameterCm)}` : ''}`;
               return (
                 <button
                   key={preset.id}
@@ -2245,6 +3248,78 @@ export default function App() {
                             <span className="cal-unit">L</span>
                           </span>
                           <button type="button" className="pill-btn small cal-set-btn" onClick={() => commitCapacity(capDraft)}>
+                            Set
+                          </button>
+                        </span>
+                      </div>
+
+                      <div className="cal-row">
+                        <div className="cal-row-info">
+                          <span className="row-label">
+                            Diameter tangki
+                            <span className="cal-source-tag">{diameterSourceLabel}</span>
+                          </span>
+                          <span className="row-label-sub">
+                            Dipakai untuk rasio kerucut ultrasonik. Kosongkan untuk mengikuti preset.
+                          </span>
+                        </div>
+                        <span className="cal-controls">
+                          <span className="cal-field">
+                            <input
+                              id="diameter-input"
+                              type="number"
+                              min="4"
+                              max="400"
+                              step="any"
+                              value={diameterDraft}
+                              onChange={(e) => setDiameterDraft(e.target.value)}
+                              onFocus={(e) => e.target.select()}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') commitDiameter(diameterDraft);
+                              }}
+                              placeholder={activeDiameterCm ? String(Math.round(activeDiameterCm * 10) / 10) : 'otomatis'}
+                              aria-label="Diameter tangki dalam sentimeter"
+                            />
+                            <span className="cal-unit">cm</span>
+                          </span>
+                          <button type="button" className="pill-btn small cal-set-btn" onClick={() => commitDiameter(diameterDraft)}>
+                            Set
+                          </button>
+                        </span>
+                      </div>
+
+                      <div className="cal-row">
+                        <div className="cal-row-info">
+                          <span className="row-label">
+                            Suhu udara acuan
+                            <span className="cal-source-tag">
+                              {reading?.tempC != null ? 'live sensor' : 'manual'}
+                            </span>
+                          </span>
+                          <span className="row-label-sub">
+                            Dipakai untuk koreksi kecepatan suara saat sensor suhu belum terpasang.
+                          </span>
+                        </div>
+                        <span className="cal-controls">
+                          <span className="cal-field">
+                            <input
+                              id="reftemp-input"
+                              type="number"
+                              min="0"
+                              max="60"
+                              step="0.5"
+                              value={refTempDraft}
+                              onChange={(e) => setRefTempDraft(e.target.value)}
+                              onFocus={(e) => e.target.select()}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') commitRefTemp(refTempDraft);
+                              }}
+                              placeholder="28"
+                              aria-label="Suhu udara acuan dalam derajat Celsius"
+                            />
+                            <span className="cal-unit">°C</span>
+                          </span>
+                          <button type="button" className="pill-btn small cal-set-btn" onClick={() => commitRefTemp(refTempDraft)}>
                             Set
                           </button>
                         </span>
@@ -2617,6 +3692,52 @@ export default function App() {
               }
             >
               {bootText}
+            </span>
+          </div>
+          <div className="group-row">
+            <span className="row-icon blue">{Icons.wifi}</span>
+            <span className="row-label">Sinyal WiFi</span>
+            <span
+              className={`row-value${
+                !deviceOffline && reading?.rssi != null
+                  ? reading.rssi <= -85
+                    ? ' is-bad'
+                    : reading.rssi <= -75
+                      ? ' is-warn'
+                      : ' is-good'
+                  : ''
+              }`}
+            >
+              {!deviceOffline && reading?.rssi != null
+                ? `${Math.round(reading.rssi)} dBm (${
+                    reading.rssi > -67
+                      ? 'kuat'
+                      : reading.rssi > -75
+                        ? 'cukup'
+                        : reading.rssi > -85
+                          ? 'lemah'
+                          : 'sangat lemah'
+                  })`
+                : '—'}
+            </span>
+          </div>
+          <div className="group-row">
+            <span className="row-icon orange">{Icons.waves}</span>
+            <span className="row-label">Sampel gagal</span>
+            <span
+              className={`row-value${
+                sampleFailInfo
+                  ? sampleFailInfo.failRatePct >= 40
+                    ? ' is-bad'
+                    : sampleFailInfo.failRatePct >= 15
+                      ? ' is-warn'
+                      : ' is-good'
+                  : ''
+              }`}
+            >
+              {sampleFailInfo
+                ? `${Math.round(sampleFailInfo.failRatePct)}% (${sampleFailInfo.rejected}/${sampleFailInfo.total} ditolak)`
+                : '—'}
             </span>
           </div>
           <div className="group-row last">

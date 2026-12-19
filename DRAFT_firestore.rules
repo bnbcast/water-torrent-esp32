@@ -1,0 +1,189 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, field, minVal, maxVal) {
+      return !(field in data) || data[field] == null || (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidDeviceSettings(data, userId) {
+      return data.keys().hasAll(['ownerId', 'refTempC', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId',
+          'customDiameterCm',
+          'refTempC',
+          'localCapacityLiters',
+          'selectedPresetId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.refTempC is number
+        && data.refTempC >= 0
+        && data.refTempC <= 60
+        && isOptionalNumber(data, 'customDiameterCm', 4, 400)
+        && isOptionalNumber(data, 'localCapacityLiters', 0, 100000)
+        && isOptionalString(data, 'selectedPresetId', 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidHistoryType(t) {
+      return t in ['fill', 'drain', 'online', 'offline', 'restart', 'pump', 'alert'];
+    }
+
+    function isValidHistoryEntry(data, userId) {
+      return data.keys().hasAll(['ownerId', 'type', 'startMs', 'durationSec', 'active', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'ownerId',
+          'type',
+          'startMs',
+          'endMs',
+          'durationSec',
+          'active',
+          'reason',
+          'source',
+          'mode',
+          'alertKind',
+          'message',
+          'deltaLiters',
+          'rateLMin',
+          'startPct',
+          'endPct',
+          'levelPct',
+          'bootCount',
+          'prevUptimeMs',
+          'endUptimeMs',
+          'rssi',
+          'failRatePct',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.ownerId is string
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.type is string
+        && data.type.size() <= 16
+        && isValidHistoryType(data.type)
+        && data.startMs is number
+        && data.startMs >= 0
+        && isOptionalNumber(data, 'endMs', 0, 9999999999999)
+        && data.durationSec is number
+        && data.durationSec >= 0
+        && data.durationSec <= 315360000
+        && data.active is bool
+        && isOptionalString(data, 'reason', 200)
+        && isOptionalString(data, 'source', 40)
+        && isOptionalString(data, 'mode', 20)
+        && isOptionalString(data, 'alertKind', 40)
+        && isOptionalString(data, 'message', 200)
+        && isOptionalNumber(data, 'deltaLiters', -1000000, 1000000)
+        && isOptionalNumber(data, 'rateLMin', -100000, 100000)
+        && isOptionalNumber(data, 'startPct', 0, 100)
+        && isOptionalNumber(data, 'endPct', 0, 100)
+        && isOptionalNumber(data, 'levelPct', 0, 100)
+        && isOptionalNumber(data, 'bootCount', 0, 100000000)
+        && isOptionalNumber(data, 'prevUptimeMs', 0, 9999999999999)
+        && isOptionalNumber(data, 'endUptimeMs', 0, 9999999999999)
+        && isOptionalNumber(data, 'rssi', -120, 0)
+        && isOptionalNumber(data, 'failRatePct', 0, 100)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/settings/{settingId} {
+      allow get: if isOwner(userId) && isValidId(settingId) && settingId == 'device';
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(settingId)
+        && settingId == 'device'
+        && isValidDeviceSettings(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(settingId)
+        && settingId == 'device'
+        && isValidDeviceSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'customDiameterCm',
+          'refTempC',
+          'localCapacityLiters',
+          'selectedPresetId',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(settingId) && settingId == 'device' && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{userId}/history/{entryId} {
+      allow get: if isOwner(userId) && isValidId(entryId) && existing().ownerId == request.auth.uid;
+      allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+      allow create: if isOwner(userId)
+        && isValidId(entryId)
+        && isValidHistoryEntry(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(entryId)
+        && isValidHistoryEntry(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'endMs',
+          'durationSec',
+          'active',
+          'reason',
+          'source',
+          'mode',
+          'alertKind',
+          'message',
+          'deltaLiters',
+          'rateLMin',
+          'startPct',
+          'endPct',
+          'levelPct',
+          'bootCount',
+          'prevUptimeMs',
+          'endUptimeMs',
+          'rssi',
+          'failRatePct',
+          'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(entryId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}

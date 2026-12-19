@@ -58,7 +58,8 @@ export const CONTAINER_PRESETS = [
     emptyCm: 10.8,
     fullCm: 2.3,
     liters: 0.35,
-    note: 'Gelas uji tinggi air 8,5 cm · offset sensor 2,3 cm (ukur manual)',
+    diameterCm: 7.2,
+    note: 'Gelas uji Ø7,2 × 8,5 cm air · offset sensor 2,3 cm (ukur manual)',
   },
   {
     id: 'ember',
@@ -66,7 +67,8 @@ export const CONTAINER_PRESETS = [
     emptyCm: 34,
     fullCm: 6,
     liters: 20,
-    note: 'Ember rumah tangga ~20 L · tinggi air 28 cm (ukur manual)',
+    diameterCm: 30.2,
+    note: 'Ember rumah tangga ~20 L · Ø30,2 × 28 cm air (ukur manual)',
   },
   tbPreset('TB 32', 300, 69, 97),
   tbPreset('TB 55', 520, 83, 118),
@@ -422,5 +424,222 @@ export function computeWaterBreakdown(reading, localCapacityLiters = 0) {
       durationSec: isNum(reading?.sessionDurationSec) ? reading.sessionDurationSec : 0,
       etaSec,
     },
+  };
+}
+
+/**
+ * Estimate HC-SR04 measurement error rate for the active tank/container size,
+ * broken down into sensor resolution, temperature drift, live ripple/spread,
+ * beam-cone wall risk, blind-zone proximity, and practical mitigations.
+ */
+export function computeSizeErrorProfile({
+  emptyCm = 120,
+  fullCm = 20,
+  capacityLiters = 0,
+  diameterCm = null,
+  refTempC = 28,
+  liveTempC = null,
+  spreadCm = null,
+  qualityScore = null,
+  failRatePct = null,
+  rssi = null,
+  presetLabel = null,
+  presetModel = null,
+} = {}) {
+  const safeEmpty = isNum(emptyCm) && emptyCm > 0 ? emptyCm : 120;
+  const safeFull = isNum(fullCm) && fullCm >= 0 ? fullCm : 20;
+  const spanCm = Math.max(1, safeEmpty - safeFull);
+  const capL = isNum(capacityLiters) && capacityLiters > 0 ? capacityLiters : 0;
+  const tempVal = isNum(liveTempC) ? liveTempC : isNum(refTempC) ? refTempC : 28;
+  const speedMs = 331.3 + 0.606 * tempVal;
+
+  // 1) Hardware nominal accuracy (±0.3 cm for HC-SR04)
+  const sensorErrCm = 0.3;
+  const sensorErrPct = (sensorErrCm / spanCm) * 100;
+
+  // 2) Speed-of-sound temperature drift (assume ±5 °C swing without live temp sensor)
+  const hasLiveTemp = isNum(liveTempC);
+  const assumedDeltaC = hasLiveTemp ? 0.5 : 5;
+  const tempErrCm = Math.max(0.05, safeEmpty * ((0.606 * assumedDeltaC) / speedMs));
+  const tempErrPct = (tempErrCm / spanCm) * 100;
+
+  // 3) Live surface ripple / spread from firmware telemetry
+  const liveSpreadCm = isNum(spreadCm) && spreadCm > 0 ? spreadCm : 0;
+  const liveSpreadPct = (liveSpreadCm / spanCm) * 100;
+
+  // Combined RSS estimate
+  const totalErrCm = Math.hypot(sensorErrCm, tempErrCm, liveSpreadCm);
+  const totalErrPct = (totalErrCm / spanCm) * 100;
+  const totalErrLiters = capL > 0 ? (totalErrPct / 100) * capL : 0;
+
+  // Beam geometry (HC-SR04 15° half-angle -> 30° full cone)
+  const coneCm = 2 * safeEmpty * Math.tan((15 * Math.PI) / 180);
+  const coneRatio = isNum(diameterCm) && diameterCm > 0 ? coneCm / diameterCm : null;
+
+  const blindZoneRisk = safeFull < 3 ? 'tinggi' : safeFull < 20 ? 'sedang' : 'aman';
+  const rangeRisk = safeEmpty > 380 ? 'tinggi' : safeEmpty >= 320 ? 'sedang' : 'aman';
+
+  const sizeLabel = presetModel
+    ? `${presetModel}${presetLabel ? ` · ${presetLabel}` : ''}`
+    : presetLabel || `Kustom (${Math.round(spanCm)} cm)`;
+
+  const fmtPct = (v) => `±${v.toFixed(v < 1 ? 2 : 1).replace('.', ',')}%`;
+  const fmtCm = (v) => `±${v.toFixed(v < 1 ? 2 : 1).replace('.', ',')} cm`;
+
+  const factors = [];
+
+  if (coneRatio != null && coneRatio >= 0.78) {
+    const high = coneRatio >= 1;
+    factors.push({
+      id: 'cone',
+      severity: high ? 'tinggi' : 'sedang',
+      title: 'Pantulan Dinding (Kerucut 30°)',
+      impact: `Ø kerucut ${Math.round(coneCm)} cm vs Ø tangki ${Math.round(diameterCm)} cm`,
+      cause: high
+        ? 'Saat air hampir kosong, lebar pancaran ultrasonik melebihi diameter tangki sehingga mengenai dinding.'
+        : 'Lebar pancaran mendekati dinding tangki; posisi sensor sedikit miring langsung memicu gema palsu.',
+      fix: 'Pasang sensor tepat di titik tengah tutup, tegak lurus 90° terhadap air, dan jauhkan dari lekukan dinding atau pipa.',
+    });
+  }
+
+  if (blindZoneRisk === 'tinggi') {
+    factors.push({
+      id: 'blind-high',
+      severity: 'tinggi',
+      title: 'Mendekati Area Buta (< 3 cm)',
+      impact: `Jarak penuh ${safeFull.toFixed(1).replace('.', ',')} cm`,
+      cause: 'HC-SR04 memiliki zona buta ~2 cm di depan transduser sehingga gema saat wadah penuh mudah terpotong atau melompat.',
+      fix: 'Naikkan dudukan sensor agar jarak penuh minimal 5 cm (atau 25 cm jika memakai sensor waterproof JSN-SR04T).',
+    });
+  } else if (blindZoneRisk === 'sedang') {
+    factors.push({
+      id: 'blind-mid',
+      severity: 'info',
+      title: 'Catatan Zona Buta Sensor Waterproof',
+      impact: `Jarak penuh ${safeFull.toFixed(1).replace('.', ',')} cm`,
+      cause: 'Aman untuk HC-SR04 biasa, tetapi terlalu dekat bila suatu saat diganti ke JSN-SR04T (area buta 20–25 cm).',
+      fix: 'Jika ganti ke JSN-SR04T, tambahkan leher/spacer pipa agar jarak air saat penuh minimal 25 cm.',
+    });
+  }
+
+  if (rangeRisk !== 'aman') {
+    factors.push({
+      id: 'range',
+      severity: rangeRisk,
+      title: 'Mendekati Batas Jarak 400 cm',
+      impact: `Jarak kosong ${safeEmpty.toFixed(0)} cm`,
+      cause: 'Gema ultrasonik melemah drastis di atas 3,2 m dan rawan timeout/no-echo saat permukaan air beriak.',
+      fix: 'Pastikan suplai 5V stabil dan sensor tegak lurus; untuk toren > 3,5 m pertimbangkan sensor tekanan hidrostatis.',
+    });
+  }
+
+  if (liveSpreadCm > 0.5) {
+    factors.push({
+      id: 'ripple',
+      severity: liveSpreadCm > 1.2 ? 'tinggi' : 'sedang',
+      title: 'Riak & Cipratan Air Terdeteksi',
+      impact: `Fluktuasi langsung ${fmtCm(liveSpreadCm)} (${fmtPct(liveSpreadPct)})`,
+      cause: 'Aliran air masuk, angin, atau cipratan tepat di bawah sensor membuat pantulan berubah-ubah.',
+      fix: 'Geser posisi sensor menjauh dari lubang inlet atau masukkan jalur ukur ke pipa PVC berlubang (stilling pipe).',
+    });
+  }
+
+  if (spanCm < 25) {
+    factors.push({
+      id: 'short-span',
+      severity: spanCm < 12 ? 'tinggi' : 'sedang',
+      title: 'Rentang Ukur Pendek',
+      impact: `Tinggi air aktif ${spanCm.toFixed(1).replace('.', ',')} cm (${fmtPct(sensorErrPct)} dasar)`,
+      cause: 'Noise tetap HC-SR04 (±0,3 cm) menjadi jauh lebih besar persentasenya saat dibagi tinggi wadah yang dangkal.',
+      fix: 'Wajar untuk gelas/ember uji; pada toren asli (span > 90 cm) persen error otomatis turun di bawah ±0,4%.',
+    });
+  }
+
+  if (isNum(failRatePct) && failRatePct >= 15) {
+    factors.push({
+      id: 'sample-fail',
+      severity: failRatePct >= 40 ? 'tinggi' : 'sedang',
+      title: 'Rasio Sampel Sensor Gagal Tinggi',
+      impact: `${Math.round(failRatePct)}% sampel gagal pantul`,
+      cause: 'Banyak ping HC-SR04 tidak kembali atau ditolak filter (embun, cipratan, dinding miring, atau kabel longgar).',
+      fix: 'Cek permukaan transduser dari embun/kotoran, pastikan tegak lurus 90°, dan periksa sambungan TRIG/ECHO/5V.',
+    });
+  }
+
+  if (isNum(rssi) && rssi <= -78) {
+    factors.push({
+      id: 'wifi-weak',
+      severity: rssi <= -85 ? 'tinggi' : 'sedang',
+      title: 'Sinyal WiFi Lemah',
+      impact: `RSSI ${Math.round(rssi)} dBm`,
+      cause: 'Jarak router ke toren terlalu jauh atau terhalang dak beton sehingga laporan MQTT rawan putus.',
+      fix: 'Dekatkan router/repeater ke area toren, atau arahkan antena modul ESP32 lebih bebas dari logam.',
+    });
+  }
+
+  if (!hasLiveTemp) {
+    factors.push({
+      id: 'temp',
+      severity: tempErrPct > 1.5 ? 'sedang' : 'info',
+      title: 'Perubahan Suhu Udara Ruang Tangki',
+      impact: `Estimasi ${fmtCm(tempErrCm)} (${fmtPct(tempErrPct)}) untuk ±5 °C`,
+      cause: `Kecepatan suara berubah ~0,17%/°C; tanpa sensor suhu aktif, sistem memakai acuan tetap ${Math.round(tempVal)} °C.`,
+      fix: 'Sesuaikan suhu acuan di bagian Kalibrasi ke suhu rata-rata atap siang (±30–34 °C) atau tambahkan sensor DS18B20.',
+    });
+  }
+
+  // Always show baseline HC-SR04 resolution + practical wiring tip when list is short.
+  factors.push({
+    id: 'resolution',
+    severity: 'info',
+    title: 'Resolusi Dasar HC-SR04',
+    impact: `${fmtCm(sensorErrCm)} (${fmtPct(sensorErrPct)})`,
+    cause: 'Batas ketelitian alami transduser 40 kHz dan timing pulseIn() pada ESP32.',
+    fix: 'Gunakan kabel pendek & jauh dari relai pompa, serta median filter (sudah aktif di firmware).',
+  });
+
+  let risk = 'rendah';
+  if (
+    totalErrPct > 4 ||
+    (coneRatio != null && coneRatio >= 1) ||
+    blindZoneRisk === 'tinggi' ||
+    rangeRisk === 'tinggi' ||
+    (isNum(failRatePct) && failRatePct >= 40) ||
+    (isNum(qualityScore) && qualityScore < 50)
+  ) {
+    risk = 'tinggi';
+  } else if (
+    totalErrPct > 1.5 ||
+    (coneRatio != null && coneRatio >= 0.78) ||
+    rangeRisk === 'sedang' ||
+    liveSpreadCm > 0.6 ||
+    (isNum(failRatePct) && failRatePct >= 15) ||
+    (isNum(rssi) && rssi <= -82) ||
+    (isNum(qualityScore) && qualityScore < 75)
+  ) {
+    risk = 'sedang';
+  }
+
+  return {
+    sizeLabel,
+    spanCm,
+    sensorErrCm,
+    sensorErrPct,
+    tempErrCm,
+    tempErrPct,
+    hasLiveTemp,
+    liveSpreadCm,
+    liveSpreadPct,
+    failRatePct: isNum(failRatePct) ? failRatePct : null,
+    rssi: isNum(rssi) ? rssi : null,
+    totalErrCm,
+    totalErrPct,
+    totalErrLiters,
+    coneCm,
+    coneRatio,
+    blindZoneRisk,
+    rangeRisk,
+    risk,
+    factors: factors.slice(0, 4),
   };
 }

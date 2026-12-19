@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   CONTAINER_PRESETS,
   TB_TANK_DATASHEET,
+  computeSizeErrorProfile,
   computeSubBarLevels,
   computeWaterBreakdown,
   describeSensorTarget,
@@ -173,4 +174,66 @@ test('describeSensorTarget distinguishes air, tembok, langit, objek-dekat, objek
   assert.equal(wallBreakdown.filledLiters, null);
   assert.equal(wallBreakdown.lastWaterPercent, 62.5);
   assert.equal(wallBreakdown.lastWaterLiters, 625);
+});
+
+test('computeSizeErrorProfile scales error rate by container size and tailors causes/mitigations', () => {
+  const glass = computeSizeErrorProfile({
+    emptyCm: 10.8,
+    fullCm: 2.3,
+    capacityLiters: 0.35,
+    presetLabel: 'Gelas',
+  });
+  const tb110 = computeSizeErrorProfile({
+    emptyCm: 138,
+    fullCm: 16.8,
+    capacityLiters: 1050,
+    diameterCm: 105,
+    presetModel: 'TB 110',
+    presetLabel: '1.050 L',
+  });
+  const tb80 = computeSizeErrorProfile({
+    emptyCm: 173,
+    fullCm: 25,
+    capacityLiters: 800,
+    diameterCm: 83,
+    presetModel: 'TB 80',
+    presetLabel: '800 L',
+    spreadCm: 1.1,
+  });
+
+  // Short-span glass has much higher percentage error than 1050 L tank
+  assert.ok(glass.totalErrPct > tb110.totalErrPct);
+  assert.equal(glass.risk, 'tinggi');
+  assert.equal(glass.blindZoneRisk, 'tinggi');
+  assert.ok(glass.factors.some((f) => f.id === 'blind-high'));
+  assert.ok(glass.factors.some((f) => f.id === 'short-span'));
+
+  // TB 110 stays low/medium risk without cone issue
+  assert.ok(tb110.coneRatio < 0.78);
+  assert.equal(tb110.risk, 'rendah');
+
+  // TB 80 flags narrow cone wall reflection and live ripple
+  assert.ok(tb80.coneRatio >= 1);
+  assert.equal(tb80.risk, 'tinggi');
+  assert.ok(tb80.factors.some((f) => f.id === 'cone'));
+  assert.ok(tb80.factors.some((f) => f.id === 'ripple'));
+  assert.ok(tb80.totalErrLiters > 0);
+
+  // Every preset (including Gelas & Ember) has a valid diameterCm for cone checks
+  for (const p of CONTAINER_PRESETS) {
+    assert.ok(typeof p.diameterCm === 'number' && p.diameterCm > 0, `${p.id} diameterCm`);
+  }
+
+  // Sample failure ratio and weak WiFi RSSI surface actionable diagnostics
+  const degraded = computeSizeErrorProfile({
+    emptyCm: 138,
+    fullCm: 16.8,
+    capacityLiters: 1050,
+    diameterCm: 105,
+    failRatePct: 45,
+    rssi: -86,
+  });
+  assert.equal(degraded.risk, 'tinggi');
+  assert.ok(degraded.factors.some((f) => f.id === 'sample-fail'));
+  assert.ok(degraded.factors.some((f) => f.id === 'wifi-weak'));
 });

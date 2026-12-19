@@ -205,8 +205,11 @@ static const unsigned long RELAY_AUTO_STALL_MS = 10UL * 60UL * 1000UL;       // 
 static const unsigned long RELAY_AUTO_MAX_RUN_MS = 4UL * 60UL * 60UL * 1000UL;  // batas total 4 jam
 static const unsigned long PUBLISH_INTERVAL_MS = 2000;
 static const unsigned long PING_TIMEOUT_US = 25000;  // ~4.3 m
-static const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
-static const unsigned long WIFI_DOWN_RESTART_MS = 15000;
+static const unsigned long WIFI_CONNECT_TIMEOUT_MS = 20000;
+static const unsigned long WIFI_RETRY_BACKOFF_MIN_MS = 30000;
+static const unsigned long WIFI_RETRY_BACKOFF_MAX_MS = 5UL * 60UL * 1000UL;
+static const unsigned long PORTAL_RETRY_AFTER_MS = 3UL * 60UL * 1000UL;
+static const unsigned long PORTAL_IDLE_BEFORE_RETRY_MS = 60UL * 1000UL;
 static const char *PREFS_NAMESPACE = "toren-cfg";
 
 // GitHub OTA: cek pertama 20 detik setelah boot (setelah WiFi/MQTT stabil),
@@ -962,7 +965,10 @@ static String portalPage() {
   return page;
 }
 
+static unsigned long gPortalLastActivityMs = 0;
+
 static void handleSave() {
+  gPortalLastActivityMs = millis();
   String previousSsid = cfg.wifiSsid;
 
   String ssid = server.arg("ssid");
@@ -971,8 +977,17 @@ static void handleSave() {
     server.send(400, "text/plain", "SSID wajib diisi.");
     return;
   }
+  if (ssid.length() > 32) {
+    server.send(400, "text/plain", "Nama WiFi (SSID) maksimal 32 karakter.");
+    return;
+  }
 
   String wifiPass = server.arg("wifi_pass");
+  if (wifiPass.length() > 0 && (wifiPass.length() < 8 || wifiPass.length() > 63)) {
+    server.send(400, "text/plain", "Password WiFi harus 8-63 karakter, atau kosongkan untuk WiFi terbuka / tidak berubah.");
+    return;
+  }
+
   cfg.wifiSsid = ssid;
   if (wifiPass.length() > 0) {
     cfg.wifiPassword = wifiPass;
@@ -983,13 +998,17 @@ static void handleSave() {
   // MQTT sengaja tidak dibaca dari form: terkunci ke default build-time (secrets.h)
   // dan tidak dapat diubah dari setting runtime mana pun.
 
-  String ghOwner = server.arg("gh_owner");
-  ghOwner.trim();
-  if (ghOwner.length() > 0) cfg.githubOwner = ghOwner;
+  if (server.hasArg("gh_owner")) {
+    String ghOwner = server.arg("gh_owner");
+    ghOwner.trim();
+    cfg.githubOwner = ghOwner;
+  }
 
-  String ghRepo = server.arg("gh_repo");
-  ghRepo.trim();
-  if (ghRepo.length() > 0) cfg.githubRepo = ghRepo;
+  if (server.hasArg("gh_repo")) {
+    String ghRepo = server.arg("gh_repo");
+    ghRepo.trim();
+    cfg.githubRepo = ghRepo;
+  }
 
   saveConfig();
   LOGI("PORTAL", "Form disimpan dari %s: ssid='%s' mqtt=%s:%d topik=%s gh=%s/%s (password tidak dicatat)",
@@ -1007,6 +1026,7 @@ static void handleSave() {
 }
 
 static void handleErase() {
+  gPortalLastActivityMs = millis();
   LOGW("PORTAL", "Permintaan hapus konfigurasi dari %s", server.client().remoteIP().toString().c_str());
   if (prefs.begin(PREFS_NAMESPACE, false)) {
     prefs.clear();
@@ -1035,12 +1055,17 @@ static void scanNetworksOnce() {
   LOGI("WIFI", "Memindai jaringan WiFi di sekitar untuk halaman setup...");
   int n = WiFi.scanNetworks();
   cachedNetworkOptions = "";
-  for (int i = 0; i < n; i++) {
-    cachedNetworkOptions += "<option value=\"" + htmlEscape(WiFi.SSID(i)) + "\">";
-    LOGD("WIFI", "  #%d '%s' RSSI=%d dBm CH=%ld enkripsi=%d",
-         i + 1, WiFi.SSID(i).c_str(), (int)WiFi.RSSI(i), (long)WiFi.channel(i), (int)WiFi.encryptionType(i));
+  if (n > 0) {
+    for (int i = 0; i < n; i++) {
+      cachedNetworkOptions += "<option value=\"" + htmlEscape(WiFi.SSID(i)) + "\">";
+      LOGD("WIFI", "  #%d '%s' RSSI=%d dBm CH=%ld enkripsi=%d",
+           i + 1, WiFi.SSID(i).c_str(), (int)WiFi.RSSI(i), (long)WiFi.channel(i), (int)WiFi.encryptionType(i));
+    }
+    LOGI("WIFI", "Scan selesai: %d jaringan terdeteksi.", n);
+  } else {
+    LOGW("WIFI", "Scan tidak menemukan jaringan (kode=%d).", n);
   }
-  LOGI("WIFI", "Scan selesai: %d jaringan terdeteksi.", n);
+  WiFi.scanDelete();
 }
 
 static void startHotspotSetup() {
@@ -1048,12 +1073,12 @@ static void startHotspotSetup() {
   char suffix[5];
   snprintf(suffix, sizeof(suffix), "%04X", (unsigned int)(mac & 0xFFFF));
   String apSsid = String("Toren-Air-Setup-") + suffix;
+  const bool hasSavedWifi = !isPlaceholder(cfg.wifiSsid);
 
   scanNetworksOnce();
 
-  WiFi.mode(WIFI_AP_STA);
+  WiFi.mode(WIFI_AP);
   WiFi.persistent(false);
-  WiFi.disconnect();
 
   IPAddress localIp(192, 168, 4, 1);
   IPAddress gateway(192, 168, 4, 1);
@@ -1063,17 +1088,28 @@ static void startHotspotSetup() {
 
   dnsServer.start(53, "*", localIp);
   registerLogRoutes();
-  server.on("/", HTTP_GET, []() { server.send(200, "text/html", portalPage()); });
+  server.on("/", HTTP_GET, []() {
+    gPortalLastActivityMs = millis();
+    server.send(200, "text/html", portalPage());
+  });
   server.on("/save", HTTP_POST, handleSave);
   server.on("/erase", HTTP_POST, handleErase);
   server.onNotFound(handleNotFound);
   server.begin();
 
+  const unsigned long portalStartMs = millis();
+  gPortalLastActivityMs = portalStartMs;
+
   LOGW("PORTAL", "=== HOTSPOT SETUP AKTIF ===");
   LOGW("PORTAL", "1) Hubungkan HP ke WiFi: %s (tanpa password)", apSsid.c_str());
   LOGW("PORTAL", "2) Buka http://192.168.4.1 lalu isi WiFi + GitHub OTA (MQTT terkunci dari firmware, tampil read-only), tekan Simpan.");
   LOGW("PORTAL", "Log serial juga bisa dilihat di http://192.168.4.1/logs");
-  LOGI("PORTAL", "ESP32 menunggu di mode setup sampai formulir disimpan...");
+  if (hasSavedWifi) {
+    LOGI("PORTAL", "WiFi tersimpan ada ('%s'): portal akan coba ulang otomatis setelah %lu dtk jika tidak ada HP terhubung.",
+         cfg.wifiSsid.c_str(), (unsigned long)(PORTAL_RETRY_AFTER_MS / 1000UL));
+  } else {
+    LOGI("PORTAL", "ESP32 menunggu di mode setup sampai formulir disimpan...");
+  }
   lcdPrintLine(0, "Setup WiFi AP:");
   lcdPrintLine(1, "192.168.4.1");
 
@@ -1081,6 +1117,18 @@ static void startHotspotSetup() {
     dnsServer.processNextRequest();
     server.handleClient();
     pollSerial();
+    if (hasSavedWifi) {
+      unsigned long now = millis();
+      if (WiFi.softAPgetStationNum() > 0) {
+        gPortalLastActivityMs = now;
+      } else if (now - portalStartMs >= PORTAL_RETRY_AFTER_MS &&
+                 now - gPortalLastActivityMs >= PORTAL_IDLE_BEFORE_RETRY_MS) {
+        LOGI("PORTAL", "Tidak ada klien setup; restart untuk mencoba ulang WiFi '%s'...",
+             cfg.wifiSsid.c_str());
+        delay(300);
+        ESP.restart();
+      }
+    }
     delay(2);
   }
 }
@@ -2694,11 +2742,16 @@ static unsigned long lastMqttAttemptMs = 0;
 static unsigned long mqttBackoffMs = 5000;  // backoff eksponensial reconnect prod: 5 dtk -> maks 300 dtk
 #endif
 static unsigned long lastWifiRetryMs = 0;
+static unsigned long wifiRetryBackoffMs = WIFI_RETRY_BACKOFF_MIN_MS;
 static unsigned long wifiDownSinceMs = 0;
 static unsigned long lastDiagLogMs = 0;
 static unsigned long gLoopStartMs = 0;
 static uint32_t gLoopMaxMs = 0;
 static uint32_t gWifiDisconnectCount = 0;
+static volatile bool gWifiGotIpPending = false;
+static volatile bool gWifiLostIpPending = false;
+static volatile uint32_t gWifiDisconnectPending = 0;
+static volatile uint8_t gWifiLastDisconnectReason = 0;
 
 static void noteLoopDuration() {
   uint32_t d = (uint32_t)(millis() - gLoopStartMs);
@@ -2722,16 +2775,35 @@ static void logPeriodicDiagnostics() {
 }
 
 static void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  // Hindari Serial/String/MQTT di task event WiFi; catat flag lalu log dari loop().
   if (event == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
+    gWifiGotIpPending = true;
+  } else if (event == ARDUINO_EVENT_WIFI_STA_LOST_IP) {
+    gWifiLostIpPending = true;
+  } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
+    gWifiLastDisconnectReason = (uint8_t)info.wifi_sta_disconnected.reason;
+    gWifiDisconnectPending = gWifiDisconnectPending + 1;
+  }
+}
+
+static void flushWifiEvents() {
+  if (gWifiGotIpPending) {
+    gWifiGotIpPending = false;
     LOGI("WIFI", "Event GOT_IP: IP=%s GW=%s RSSI=%d dBm CH=%ld",
          WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
          WiFi.RSSI(), (long)WiFi.channel());
-  } else if (event == ARDUINO_EVENT_WIFI_STA_LOST_IP) {
+  }
+  if (gWifiLostIpPending) {
+    gWifiLostIpPending = false;
     LOGW("WIFI", "Event LOST_IP: lease DHCP hilang.");
-  } else if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
-    gWifiDisconnectCount++;
-    LOGW("WIFI", "Event DISCONNECTED reason=%u (total disconnect=%lu)",
-         (unsigned)info.wifi_sta_disconnected.reason, (unsigned long)gWifiDisconnectCount);
+  }
+  if (gWifiDisconnectPending > 0) {
+    uint32_t count = gWifiDisconnectPending;
+    uint8_t reason = gWifiLastDisconnectReason;
+    gWifiDisconnectPending = 0;
+    gWifiDisconnectCount += count;
+    LOGW("WIFI", "Event DISCONNECTED reason=%u (baru=%lu total=%lu)",
+         (unsigned)reason, (unsigned long)count, (unsigned long)gWifiDisconnectCount);
   }
 }
 
@@ -3316,6 +3388,8 @@ void setup() {
     analogSetPinAttenuation((uint8_t)VBAT_SENSE_PIN, ADC_11db);
   }
 
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);
   LOGI("BOOT", "Chip=%s rev=%d cores=%d flash=%uMB MAC=%s",
        ESP.getChipModel(), ESP.getChipRevision(), ESP.getChipCores(),
        (unsigned)(ESP.getFlashChipSize() / (1024 * 1024)), WiFi.macAddress().c_str());
@@ -3402,80 +3476,85 @@ void loop() {
   unsigned long now = millis();
   gLoopStartMs = now;
   pollSerial();
+  flushWifiEvents();
 
-  // WiFi putus di tengah jalan: coba reconnect sebentar, lalu restart.
-  // Restart membuat boot-logic mencoba lagi dari awal, dan bila tetap gagal
-  // ESP32 masuk hotspot setup secara otomatis.
-  if (WiFi.status() != WL_CONNECTED) {
-    if (wifiDownSinceMs == 0) wifiDownSinceMs = now;
-    if (now - lastWifiRetryMs >= 5000) {
+  const bool wifiConnected = (WiFi.status() == WL_CONNECTED);
+  if (!wifiConnected) {
+    if (wifiDownSinceMs == 0) {
+      wifiDownSinceMs = now;
       lastWifiRetryMs = now;
+      wifiRetryBackoffMs = WIFI_RETRY_BACKOFF_MIN_MS;
+      LOGW("WIFI", "WiFi terputus — sensor & pompa otomatis tetap jalan lokal sambil menunggu reconnect.");
+    } else if (now - lastWifiRetryMs >= wifiRetryBackoffMs) {
+      // Biarkan autoReconnect bekerja dulu; reconnect manual hanya dengan backoff panjang
+      // agar tidak memutus handshake WPA2/DHCP yang sedang berlangsung.
+      lastWifiRetryMs = now;
+      LOGI("WIFI", "Mencoba reconnect WiFi (putus %lu dtk, backoff %lu dtk)...",
+           (unsigned long)((now - wifiDownSinceMs) / 1000UL),
+           (unsigned long)(wifiRetryBackoffMs / 1000UL));
       WiFi.reconnect();
+      wifiRetryBackoffMs *= 2;
+      if (wifiRetryBackoffMs > WIFI_RETRY_BACKOFF_MAX_MS) {
+        wifiRetryBackoffMs = WIFI_RETRY_BACKOFF_MAX_MS;
+      }
     }
-    if (now - wifiDownSinceMs >= WIFI_DOWN_RESTART_MS) {
-      LOGW("WIFI", "WiFi putus terlalu lama, restart (akan masuk hotspot setup bila tetap gagal)...");
-      delay(500);
-      ESP.restart();
+  } else {
+    if (wifiDownSinceMs != 0) {
+      LOGI("WIFI", "WiFi pulih kembali setelah %lu dtk offline.",
+           (unsigned long)((now - wifiDownSinceMs) / 1000UL));
+      wifiDownSinceMs = 0;
+      wifiRetryBackoffMs = WIFI_RETRY_BACKOFF_MIN_MS;
     }
-    delay(50);
-    noteLoopDuration();
-    return;
-  }
-  wifiDownSinceMs = 0;
+
 #ifdef ENV_DEV
-  updateNtpSync();
+    updateNtpSync();
 #else
-  // Prod: NTP/SNTP (UDP) hanya setelah MQTT TLS terhubung — menghindari race
-  // lwIP udp_new_ip_type yang teramati di hardware saat TLS connect bersamaan.
-  if (mqtt.connected()) updateNtpSync();
+    // Prod: NTP/SNTP (UDP) hanya setelah MQTT TLS terhubung — menghindari race
+    // lwIP udp_new_ip_type yang teramati di hardware saat TLS connect bersamaan.
+    if (mqtt.connected()) updateNtpSync();
 #endif
 
 #ifndef ENV_DEV
-  // Prod saja: MQTT dengan backoff eksponensial (dev = lokal saja, tanpa MQTT).
-  if (!mqtt.connected() && now - lastMqttAttemptMs >= mqttBackoffMs) {
-    lastMqttAttemptMs = now;
-    if (connectMqttOnce()) {
-      mqttBackoffMs = 5000;
-    } else {
-      mqttBackoffMs *= 2;
-      if (mqttBackoffMs > 300000UL) mqttBackoffMs = 300000UL;
+    // Prod saja: MQTT dengan backoff eksponensial (dev = lokal saja, tanpa MQTT).
+    if (!mqtt.connected() && now - lastMqttAttemptMs >= mqttBackoffMs) {
+      lastMqttAttemptMs = now;
+      if (connectMqttOnce()) {
+        mqttBackoffMs = 5000;
+      } else {
+        mqttBackoffMs *= 2;
+        if (mqttBackoffMs > 300000UL) mqttBackoffMs = 300000UL;
+      }
     }
-  }
-  if (mqtt.connected()) {
-    mqtt.loop();
-  }
+    if (mqtt.connected()) {
+      mqtt.loop();
+    }
 #endif
 
+    if (gWebServerActive) {
+      server.handleClient();
+    }
+
 #ifdef ENV_DEV
+    const bool otaDue = otaRequested && now >= otaEarliestMs;  // dev: OTA hanya manual via serial
+#else
+    const bool otaDue = now >= otaEarliestMs &&
+                        (otaRequested ||
+                         (lastOtaCheckMs == 0 && now >= OTA_FIRST_CHECK_MS) ||
+                         (lastOtaCheckMs > 0 && now - lastOtaCheckMs >= OTA_CHECK_INTERVAL_MS));
+#endif
+    if (otaDue) {
+      lastOtaCheckMs = now;
+      otaRequested = false;
+      checkGithubOta();
+    }
+  }
+
+  // Pengukuran sensor, LCD, Serial, dan pompa otomatis tetap berjalan meski WiFi/MQTT putus.
+  // publishLevel() sudah menjaga mqtt.publish() bila MQTT belum terhubung.
   if (immediateMeasureRequested || realtimeMode || now - lastPublishMs >= publishIntervalMs) {
     immediateMeasureRequested = false;
     lastPublishMs = now;
-    publishLevel();  // dev: ukur + log lokal saja, payload tidak dikirim ke broker
-  }
-#else
-  if (mqtt.connected() && (immediateMeasureRequested || realtimeMode || now - lastPublishMs >= publishIntervalMs)) {
-    immediateMeasureRequested = false;
-    lastPublishMs = now;
     publishLevel();
-  }
-#endif
-
-  if (gWebServerActive) {
-    server.handleClient();
-  }
-
-#ifdef ENV_DEV
-  const bool otaDue = otaRequested && now >= otaEarliestMs;  // dev: OTA hanya manual via serial
-#else
-  const bool otaDue = now >= otaEarliestMs &&
-                      (otaRequested ||
-                       (lastOtaCheckMs == 0 && now >= OTA_FIRST_CHECK_MS) ||
-                       (lastOtaCheckMs > 0 && now - lastOtaCheckMs >= OTA_CHECK_INTERVAL_MS));
-#endif
-  if (otaDue) {
-    lastOtaCheckMs = now;
-    otaRequested = false;
-    checkGithubOta();
   }
 
   if (now - lastDiagLogMs >= 60000UL) {
